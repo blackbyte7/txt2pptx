@@ -103,3 +103,145 @@ def test_transport_security(settings):
     assert "decks.example.com" in _transport_security(settings, "0.0.0.0").allowed_hosts
     settings.mcp_allowed_hosts = ["*"]
     assert _transport_security(settings, "0.0.0.0").enable_dns_rebinding_protection is False
+
+
+# ---------------------------------------------------------------------------- HTTP authentication --
+
+import json  # noqa: E402
+import os  # noqa: E402
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import httpx2  # noqa: E402
+from mcp.client.streamable_http import streamable_http_client  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+
+from txt2pptx.config import Settings  # noqa: E402
+from txt2pptx.mcp_server import BearerTokenMiddleware, InsecureBindError, build_http_app, main  # noqa: E402
+
+TOKEN = "t" * 40
+
+
+async def _call_asgi(app, headers=(), scope_type="http"):
+    sent, called = [], []
+
+    async def inner(scope, receive, send):
+        called.append(scope["type"])
+
+    async def receive():
+        return {"type": "http.request"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": scope_type, "headers": [(k.encode(), v.encode()) for k, v in headers]}
+    await BearerTokenMiddleware(inner, TOKEN)(scope, receive, send)
+    return called, sent
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        (),
+        [("authorization", "Bearer wrong")],
+        [("authorization", TOKEN)],
+        [("authorization", f"Basic {TOKEN}")],
+    ],
+)
+async def test_middleware_rejects_missing_or_wrong_token(headers):
+    called, sent = await _call_asgi(None, headers)
+    assert called == []
+    assert sent[0]["status"] == 401
+    assert (b"www-authenticate", b'Bearer realm="txt2pptx"') in sent[0]["headers"]
+
+
+async def test_middleware_accepts_token_and_passes_lifespan():
+    assert (await _call_asgi(None, [("authorization", f"Bearer {TOKEN}")]))[0] == ["http"]
+    assert (await _call_asgi(None, scope_type="lifespan"))[0] == ["lifespan"]
+
+
+def test_token_must_be_long():
+    with pytest.raises(ValidationError):
+        Settings(mcp_auth_token="short")
+
+
+def test_public_bind_requires_token_or_explicit_opt_out(settings, service):
+    server = create_server(service)
+    with pytest.raises(InsecureBindError, match="TXT2PPTX_MCP_AUTH_TOKEN"):
+        build_http_app(server, settings, "0.0.0.0")
+    assert not isinstance(build_http_app(server, settings, "127.0.0.1"), BearerTokenMiddleware)
+    settings.mcp_allow_unauthenticated = True
+    assert not isinstance(build_http_app(server, settings, "0.0.0.0"), BearerTokenMiddleware)
+    settings.mcp_auth_token = SecretStr(TOKEN)
+    assert isinstance(build_http_app(server, settings, "0.0.0.0"), BearerTokenMiddleware)
+    assert isinstance(build_http_app(server, settings, "127.0.0.1"), BearerTokenMiddleware)
+
+
+def test_main_refuses_public_bind_without_token(monkeypatch, tmp_path):
+    monkeypatch.setenv("TXT2PPTX_HOME", str(tmp_path))
+    monkeypatch.setenv("TXT2PPTX_LOG_DIR", "")
+    with pytest.raises(SystemExit) as exc:
+        main(["--transport", "streamable-http", "--host", "0.0.0.0"])
+    assert exc.value.code == 2
+
+
+@pytest.fixture
+def http_server(tmp_path):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    exe = Path(sys.executable).with_name("txt2pptx-mcp" + (".exe" if os.name == "nt" else ""))
+    env = {
+        **os.environ,
+        "TXT2PPTX_HOME": str(tmp_path),
+        "TXT2PPTX_MCP_AUTH_TOKEN": TOKEN,
+        "TXT2PPTX_LOG_DIR": "",
+    }
+    env.pop("OPENAI_API_KEY", None)
+    env.pop("ANTHROPIC_API_KEY", None)
+    proc = subprocess.Popen(
+        [str(exe), "--transport", "streamable-http", "--port", str(port)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    url = f"http://127.0.0.1:{port}/mcp"
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                break
+        except OSError:
+            time.sleep(0.3)
+    else:
+        proc.kill()
+        pytest.fail("MCP HTTP server did not start: " + proc.stderr.read().decode(errors="replace"))
+    yield url
+    proc.terminate()
+    proc.wait(timeout=20)
+
+
+async def test_http_server_end_to_end_with_token(http_server):
+    async with httpx2.AsyncClient() as anonymous:
+        response = await anonymous.post(
+            http_server,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={"accept": "application/json, text/event-stream"},
+        )
+    assert response.status_code == 401
+    assert json.loads(response.text)["error"] == "unauthorized"
+
+    authed = httpx2.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"})
+    async with Client(streamable_http_client(http_server, http_client=authed)) as client:
+        names = {t.name for t in (await client.list_tools()).tools}
+    assert "create_presentation" in names
+
+
+async def test_oversized_outline_rejected(service):
+    huge = {"slides": [{"title": "t"}] * 500}
+    async with Client(create_server(service)) as client:
+        result = await client.call_tool("create_presentation", {"outline": huge})
+    assert result.is_error

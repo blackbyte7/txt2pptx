@@ -1,5 +1,6 @@
 # docker compose up ui      -> web UI on http://localhost:7860
 # docker compose up mcp     -> MCP (Streamable HTTP) on http://localhost:8000/mcp
+#                              requires TXT2PPTX_MCP_AUTH_TOKEN in .env (send it as "Authorization: Bearer ...")
 services:
   ui:
     build: .

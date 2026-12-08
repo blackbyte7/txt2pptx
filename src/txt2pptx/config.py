@@ -107,6 +107,16 @@ class Settings(BaseSettings):
         default_factory=list,
         description="Extra Host headers accepted by the HTTP transport (DNS-rebinding protection).",
     )
+    mcp_auth_token: SecretStr | None = Field(
+        None,
+        min_length=32,
+        description="Bearer token required by the HTTP transport (generate with `openssl rand -hex 32`).",
+    )
+    mcp_allow_unauthenticated: bool = Field(
+        False,
+        description="Allow binding the HTTP transport to a non-loopback address without a token "
+        "(only behind an authenticating reverse proxy).",
+    )
 
     @field_validator("openai_api_key", "anthropic_api_key", mode="before")
     @classmethod

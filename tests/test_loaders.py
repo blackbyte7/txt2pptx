@@ -89,3 +89,34 @@ def test_corrupt_file_wrapped(tmp_path):
     path.write_bytes(b"not a zip")
     with pytest.raises(UnsupportedFileError, match="Could not read"):
         load_text(path)
+
+
+def test_zip_bomb_rejected(tmp_path):
+    import zipfile
+
+    path = tmp_path / "bomb.docx"
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/document.xml", b"\0" * (20 * 1024 * 1024))  # ~1000:1 compression
+    with pytest.raises(UnsupportedFileError, match="decompression bomb"):
+        load_text(path)
+
+
+def test_not_a_zip_office_file(tmp_path):
+    path = tmp_path / "fake.pptx"
+    path.write_bytes(b"plain text, not a zip")
+    with pytest.raises(UnsupportedFileError, match="not a valid Office document"):
+        load_text(path)
+
+
+def test_max_chars_stops_extraction(tmp_path):
+    path = tmp_path / "long.txt"
+    path.write_text("a" * 10_000)
+    assert len(load_text(path, max_chars=1234)) == 1234
+
+
+def test_pdf_page_cap(tmp_path, monkeypatch):
+    from txt2pptx import loaders
+
+    pdf = write_text_pdf(tmp_path / "doc.pdf", ["Page text"])
+    monkeypatch.setattr(loaders, "MAX_PDF_PAGES", 0)
+    assert load_documents(pdf) == []

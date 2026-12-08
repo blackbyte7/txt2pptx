@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -12,13 +13,26 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_EXTENSIONS = (".txt", ".md", ".pdf", ".docx", ".pptx", ".html", ".htm")
 
+# Safety limits against decompression bombs and pathological documents.
+MAX_PDF_PAGES = 1_000
+MAX_SLIDES = 1_000
+MAX_UNCOMPRESSED_BYTES = 300 * 1024 * 1024  # total of all members in a .docx/.pptx
+MAX_COMPRESSION_RATIO = 200
+MAX_ZIP_MEMBERS = 20_000
+
 
 class UnsupportedFileError(ValueError):
     pass
 
 
-def load_documents(path: str | Path, *, max_bytes: int | None = None) -> list[Document]:
-    """Extract text from *path* as LangChain documents (one per page/slide where applicable)."""
+def load_documents(
+    path: str | Path, *, max_bytes: int | None = None, max_chars: int | None = None
+) -> list[Document]:
+    """Extract text from *path* as LangChain documents (one per page/slide where applicable).
+
+    *max_bytes* rejects larger files up front; *max_chars* stops extraction once that much text has been
+    collected, so multi-page formats are not parsed further than needed.
+    """
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"Input file not found: {path}")
@@ -33,6 +47,9 @@ def load_documents(path: str | Path, *, max_bytes: int | None = None) -> list[Do
             f"File is too large ({size / 1e6:.1f} MB; limit {max_bytes / 1e6:.0f} MB)."
         )
 
+    if suffix in {".docx", ".pptx"}:
+        _check_zip_container(path)
+
     loader = {
         ".txt": _load_text,
         ".md": _load_text,
@@ -43,26 +60,63 @@ def load_documents(path: str | Path, *, max_bytes: int | None = None) -> list[Do
         ".htm": _load_html,
     }[suffix]
     try:
-        docs = loader(path)
+        docs = loader(path, max_chars)
     except (FileNotFoundError, UnsupportedFileError):
         raise
     except Exception as exc:
         raise UnsupportedFileError(f"Could not read {path.name}: {exc}") from exc
-    docs = [d for d in docs if d.page_content.strip()]
+    docs = _truncate([d for d in docs if d.page_content.strip()], max_chars)
     logger.info(
         "Loaded %s: %d section(s), %d chars", path.name, len(docs), sum(len(d.page_content) for d in docs)
     )
     return docs
 
 
-def load_text(path: str | Path, *, max_bytes: int | None = None) -> str:
-    return "\n\n".join(d.page_content.strip() for d in load_documents(path, max_bytes=max_bytes))
+def load_text(path: str | Path, *, max_bytes: int | None = None, max_chars: int | None = None) -> str:
+    docs = load_documents(path, max_bytes=max_bytes, max_chars=max_chars)
+    return "\n\n".join(d.page_content.strip() for d in docs)
+
+
+def _truncate(docs: list[Document], max_chars: int | None) -> list[Document]:
+    if not max_chars:
+        return docs
+    kept: list[Document] = []
+    total = 0
+    for doc in docs:
+        if total >= max_chars:
+            break
+        room = max_chars - total
+        if len(doc.page_content) > room:
+            doc = Document(page_content=doc.page_content[:room], metadata=doc.metadata)
+        kept.append(doc)
+        total += len(doc.page_content)
+    return kept
+
+
+def _check_zip_container(path: Path) -> None:
+    """Reject Office files that would expand to an unreasonable size (decompression bombs)."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            members = archive.infolist()
+    except zipfile.BadZipFile as exc:
+        raise UnsupportedFileError(
+            f"Could not read {path.name}: not a valid Office document ({exc})"
+        ) from exc
+    if len(members) > MAX_ZIP_MEMBERS:
+        raise UnsupportedFileError(f"{path.name} contains too many parts ({len(members)}).")
+    uncompressed = sum(m.file_size for m in members)
+    ratio = uncompressed / max(1, sum(m.compress_size for m in members))
+    if uncompressed > MAX_UNCOMPRESSED_BYTES or ratio > MAX_COMPRESSION_RATIO:
+        raise UnsupportedFileError(
+            f"{path.name} expands to {uncompressed / 1e6:.0f} MB (ratio {ratio:.0f}:1); "
+            "refusing to process a possible decompression bomb."
+        )
 
 
 # ------------------------------------------------------------------------------------- loaders ----
 
 
-def _load_text(path: Path) -> list[Document]:
+def _load_text(path: Path, max_chars: int | None = None) -> list[Document]:
     raw = path.read_bytes()
     for encoding in ("utf-8-sig", "cp1252", "latin-1"):
         try:
@@ -73,17 +127,24 @@ def _load_text(path: Path) -> list[Document]:
     return [Document(page_content=text, metadata={"source": str(path)})]
 
 
-def _load_pdf(path: Path) -> list[Document]:
+def _load_pdf(path: Path, max_chars: int | None = None) -> list[Document]:
     from pypdf import PdfReader
 
     reader = PdfReader(path)
-    return [
-        Document(page_content=page.extract_text() or "", metadata={"source": str(path), "page": i + 1})
-        for i, page in enumerate(reader.pages)
-    ]
+    if len(reader.pages) > MAX_PDF_PAGES:
+        logger.warning("%s has %d pages; reading the first %d", path.name, len(reader.pages), MAX_PDF_PAGES)
+    docs: list[Document] = []
+    total = 0
+    for i, page in enumerate(reader.pages):
+        if i >= MAX_PDF_PAGES or (max_chars and total >= max_chars):
+            break
+        text = page.extract_text() or ""
+        total += len(text)
+        docs.append(Document(page_content=text, metadata={"source": str(path), "page": i + 1}))
+    return docs
 
 
-def _load_docx(path: Path) -> list[Document]:
+def _load_docx(path: Path, max_chars: int | None = None) -> list[Document]:
     import docx
 
     document = docx.Document(str(path))
@@ -101,12 +162,15 @@ def _load_docx(path: Path) -> list[Document]:
     return [Document(page_content="\n".join(parts), metadata={"source": str(path)})]
 
 
-def _load_pptx(path: Path) -> list[Document]:
+def _load_pptx(path: Path, max_chars: int | None = None) -> list[Document]:
     from pptx import Presentation
 
     prs = Presentation(str(path))
     docs: list[Document] = []
+    total = 0
     for number, slide in enumerate(prs.slides, start=1):
+        if number > MAX_SLIDES or (max_chars and total >= max_chars):
+            break
         lines: list[str] = []
         for shape in slide.shapes:
             if shape.has_text_frame:
@@ -117,7 +181,9 @@ def _load_pptx(path: Path) -> list[Document]:
             notes = slide.notes_slide.notes_text_frame.text.strip()
             if notes:
                 lines.append(f"Notes: {notes}")
-        docs.append(Document(page_content="\n".join(lines), metadata={"source": str(path), "slide": number}))
+        text = "\n".join(lines)
+        total += len(text)
+        docs.append(Document(page_content=text, metadata={"source": str(path), "slide": number}))
     return docs
 
 
@@ -147,7 +213,7 @@ class _TextExtractor(HTMLParser):
             self.parts.append(data)
 
 
-def _load_html(path: Path) -> list[Document]:
+def _load_html(path: Path, max_chars: int | None = None) -> list[Document]:
     parser = _TextExtractor()
     parser.feed(_load_text(path)[0].page_content)
     lines = [" ".join(line.split()) for line in "".join(parser.parts).splitlines()]

@@ -92,3 +92,71 @@ def test_unsafe_review_gets_default_warning():
 def test_outline_json_schema_is_generated():
     schema = PresentationOutline.model_json_schema()
     assert "slides" in schema["properties"]
+
+
+@pytest.mark.parametrize(
+    "outline",
+    [
+        {"slides": [{"title": "t"}] * 201},
+        {"slides": [{"title": "x" * 2001}]},
+        {
+            "slides": [
+                {"title": "t", "content_elements": [{"element_type": "text", "bullet_points": ["b"] * 31}]}
+            ]
+        },
+        {"slides": [{"title": "t", "content_elements": [{"element_type": "text"}] * 9}]},
+        {
+            "slides": [
+                {
+                    "title": "t",
+                    "content_elements": [{"element_type": "table", "headers": ["h"] * 21, "rows": [["c"]]}],
+                }
+            ]
+        },
+        {
+            "slides": [
+                {
+                    "title": "t",
+                    "content_elements": [{"element_type": "table", "headers": ["h"], "rows": [["c"]] * 201}],
+                }
+            ]
+        },
+        {
+            "slides": [
+                {
+                    "title": "t",
+                    "content_elements": [
+                        {
+                            "element_type": "chart",
+                            "categories": [str(i) for i in range(101)],
+                            "series": [{"name": "s", "values": [1]}],
+                        }
+                    ],
+                }
+            ]
+        },
+        {"slides": [{"title": "t", "speaker_notes": "n" * 20_001}]},
+    ],
+)
+def test_size_limits_enforced(outline):
+    with pytest.raises(ValidationError):
+        PresentationOutline.model_validate(outline)
+
+
+def test_limits_allow_realistic_content():
+    outline = PresentationOutline.model_validate(
+        {
+            "slides": [
+                {
+                    "title": "t",
+                    "speaker_notes": "n" * 15_000,
+                    "content_elements": [
+                        {"element_type": "table", "headers": ["h"] * 20, "rows": [["c"] * 20] * 200}
+                    ],
+                }
+            ]
+            * 50
+        }
+    )
+    assert len(outline.slides) == 50
+    assert PresentationOutline.model_json_schema()["properties"]["slides"]["maxItems"] == 200

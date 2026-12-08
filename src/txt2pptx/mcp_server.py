@@ -11,6 +11,7 @@ The client's own LLM writes a :class:`~txt2pptx.schemas.PresentationOutline` and
 # NOTE: no ``from __future__ import annotations`` here - the MCP SDK inspects real annotations.
 
 import argparse
+import hmac
 import logging
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from txt2pptx import __version__
 from txt2pptx.config import Settings, get_settings
@@ -260,6 +262,67 @@ def _transport_security(settings: Settings, host: str) -> TransportSecuritySetti
     return TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+class BearerTokenMiddleware:
+    """Pure ASGI middleware requiring ``Authorization: Bearer <token>`` on every HTTP request."""
+
+    def __init__(self, app: ASGIApp, token: str):
+        self.app = app
+        self._expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        supplied = dict(scope.get("headers") or []).get(b"authorization", b"")
+        if scope["type"] == "http" and hmac.compare_digest(supplied, self._expected):
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        body = b'{"error": "unauthorized", "error_description": "missing or invalid bearer token"}'
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                    (b"www-authenticate", b'Bearer realm="txt2pptx"'),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
+class InsecureBindError(RuntimeError):
+    pass
+
+
+def build_http_app(server: MCPServer, settings: Settings, host: str) -> ASGIApp:
+    """The Streamable HTTP ASGI app, wrapped with bearer-token auth when a token is configured.
+
+    Refuses to expose an unauthenticated server on a non-loopback address unless explicitly allowed.
+    """
+    app: ASGIApp = server.streamable_http_app(
+        host=host, transport_security=_transport_security(settings, host)
+    )
+    if settings.mcp_auth_token:
+        return BearerTokenMiddleware(app, settings.mcp_auth_token.get_secret_value())
+    if host not in _LOOPBACK_HOSTS and not settings.mcp_allow_unauthenticated:
+        raise InsecureBindError(
+            f"Refusing to serve MCP on {host} without authentication. Set TXT2PPTX_MCP_AUTH_TOKEN "
+            "(e.g. `openssl rand -hex 32`) or, behind an authenticating proxy, "
+            "TXT2PPTX_MCP_ALLOW_UNAUTHENTICATED=true."
+        )
+    if host not in _LOOPBACK_HOSTS:
+        logger.warning("MCP HTTP server on %s has NO authentication (explicitly allowed).", host)
+    return app
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="txt2pptx-mcp", description="txt2pptx MCP server")
     parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
@@ -284,13 +347,19 @@ def main(argv: list[str] | None = None) -> None:
     if args.transport == "stdio":
         server.run("stdio")
     else:
+        import uvicorn
+
         host = args.host or settings.mcp_host
-        server.run(
-            "streamable-http",
-            host=host,
-            port=args.port or settings.mcp_port,
-            transport_security=_transport_security(settings, host),
+        try:
+            app = build_http_app(server, settings, host)
+        except InsecureBindError as exc:
+            logger.error("%s", exc)
+            raise SystemExit(2) from exc
+        auth = "bearer token" if settings.mcp_auth_token else "no auth (loopback only)"
+        logger.info(
+            "Streamable HTTP endpoint http://%s:%s/mcp (%s)", host, args.port or settings.mcp_port, auth
         )
+        uvicorn.run(app, host=host, port=args.port or settings.mcp_port, log_level=settings.log_level.lower())
 
 
 if __name__ == "__main__":

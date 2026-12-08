@@ -98,8 +98,19 @@ Decks are written to `~/txt2pptx/exports` unless you set `TXT2PPTX_HOME` or `TXT
 txt2pptx-mcp --transport streamable-http --host 127.0.0.1 --port 8000   # endpoint: http://127.0.0.1:8000/mcp
 ```
 
-DNS-rebinding protection is always on. When binding to a public interface, list your public host names in
-`TXT2PPTX_MCP_ALLOWED_HOSTS` and put the server behind a TLS-terminating, authenticating reverse proxy.
+DNS-rebinding protection is always on. To serve other machines, set a bearer token. The server **refuses to
+start on a non-loopback address without one**:
+
+```bash
+export TXT2PPTX_MCP_AUTH_TOKEN=$(openssl rand -hex 32)
+export TXT2PPTX_MCP_ALLOWED_HOSTS='["decks.example.com:*"]'
+txt2pptx-mcp --transport streamable-http --host 0.0.0.0
+```
+
+Clients must send `Authorization: Bearer <token>`. In Claude Code, for example:
+`claude mcp add --transport http txt2pptx https://decks.example.com/mcp --header "Authorization: Bearer <token>"`.
+Terminate TLS in front of the server. If an authenticating reverse proxy already protects it, you can opt out
+of the token with `TXT2PPTX_MCP_ALLOW_UNAUTHENTICATED=true`.
 
 ## Docker
 
@@ -124,7 +135,8 @@ the full list. The most important ones:
 | `OPENAI_MODEL` / `ANTHROPIC_MODEL` | `gpt-6-astra` / `claude-sonnet-5-5` | Model names |
 | `TXT2PPTX_HOME` | `.` (MCP: `~/txt2pptx`) | Base for relative paths (`exports/`, `cache/`, `logs/`) |
 | `TXT2PPTX_SERVER_NAME` | `127.0.0.1` | Web UI bind address. Set `TXT2PPTX_UI_AUTH=user:pass` when exposing it |
-| `TXT2PPTX_EXPORT_RETENTION_HOURS` | `72` | Deletes old generated files automatically (`0` = keep forever) |
+| `TXT2PPTX_EXPORT_RETENTION_HOURS` | `72` | Deletes old *generated* files automatically (`0` = keep forever) |
+| `TXT2PPTX_MCP_AUTH_TOKEN` | – | Bearer token for the MCP HTTP transport (required for non-loopback binds) |
 | `TXT2PPTX_ENABLE_CODE_EXECUTION` | `false` | Experimental mode that executes LLM-written python-pptx code |
 | `DOCS_PATH` | `data/python-pptx-documentation.pdf` | Optional reference docs for retrieval (needs an OpenAI key for embeddings) |
 
@@ -160,12 +172,25 @@ The renderer accepts a `PresentationOutline`. Print its JSON schema with:
 ## Security notes
 
 - The experimental **code-generation mode** runs LLM-written Python. It is **off by default**. When enabled,
-  the code must pass a strict AST allow-list (no file, network, or OS access, no dunder access), then runs in
-  an isolated interpreter (`-I`) in an empty temp directory, with a stripped environment and a timeout. That
-  is defense in depth, not a sandbox. Only enable it inside a container.
+  the code passes two independent layers:
+  - a strict AST allow-list (no file, network, or OS access, no dunder access, and no attributes such as
+    `typing.sys` that lead to dangerous modules)
+  - an isolated interpreter (`python -I -B`) in an empty temp directory with no credentials, a timeout,
+    POSIX resource limits, and a [PEP 578](https://peps.python.org/pep-0578/) audit hook. The hook blocks
+    process creation, networking, `ctypes`, environment changes, and file access outside the work directory,
+    even when the generated code catches the exception.
+
+  It is still not a VM, so enable it only inside a container.
 - The web UI binds to localhost by default. Before exposing it, set `TXT2PPTX_UI_AUTH`, because the UI can spend the
   server's API key.
-- MCP file access is limited to the output directory, and path traversal is rejected.
+- The MCP HTTP transport needs `TXT2PPTX_MCP_AUTH_TOKEN` for any non-loopback bind. MCP file access is limited to
+  the output directory, and path traversal is rejected.
+- Export retention only deletes files txt2pptx generated (`<name>_<timestamp>_<id>.*`), so the output directory
+  can safely be a folder that also holds your own files.
+- Requests are bounded: at most 200 slides per outline, plus limits on bullets, table and chart sizes, and text length.
+  Uploads are size-limited, `.docx`/`.pptx` zip bombs are rejected, PDFs are read up to 1,000 pages, and
+  extraction stops at `TXT2PPTX_MAX_INPUT_CHARS`.
+- CI runs `pip-audit` against the lockfile, and Dependabot keeps dependencies current.
 
 ## Development
 

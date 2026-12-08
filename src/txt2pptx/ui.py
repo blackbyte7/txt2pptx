@@ -30,6 +30,7 @@ STYLES = [
 METHOD_OUTLINE = "Structured outline (recommended)"
 METHOD_CODE = "Direct python-pptx code (experimental)"
 PROVIDERS = {"OpenAI": "openai", "Anthropic": "anthropic"}
+MAX_OUTLINE_JSON_CHARS = 2_000_000
 
 
 def _result_markdown(result: PresentationResult) -> str:
@@ -146,6 +147,8 @@ def create_app(service: PresentationService | None = None) -> gr.Blocks:
     ) -> tuple[list[str], str]:
         if not outline_json:
             raise gr.Error("Paste or generate an outline first.")
+        if isinstance(outline_json, str) and len(outline_json) > MAX_OUTLINE_JSON_CHARS:
+            raise gr.Error(f"Outline JSON is too large (limit {MAX_OUTLINE_JSON_CHARS // 1_000_000} MB).")
         try:
             data = json.loads(outline_json) if isinstance(outline_json, str) else outline_json
             result = service.build(

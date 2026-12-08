@@ -22,6 +22,16 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
 
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Check locked runtime dependencies for known vulnerabilities
+        run: |
+          uv export --frozen --all-extras --no-dev --no-hashes --no-emit-project -o requirements-audit.txt
+          uvx pip-audit -r requirements-audit.txt --progress-spinner off
+
   test:
     strategy:
       fail-fast: false

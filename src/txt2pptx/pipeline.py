@@ -201,7 +201,11 @@ class PresentationService:
         progress: ProgressCallback = _no_progress,
     ) -> PresentationResult:
         progress(0.02, "Reading the document")
-        text = load_text(path, max_bytes=self.settings.max_upload_mb * 1024 * 1024)
+        text = load_text(
+            path,
+            max_bytes=self.settings.max_upload_mb * 1024 * 1024,
+            max_chars=self.settings.max_input_chars + 1,  # +1 keeps the truncation warning accurate
+        )
         if not text.strip():
             raise ValueError("No text could be extracted from the document.")
         options = options or GenerationOptions()

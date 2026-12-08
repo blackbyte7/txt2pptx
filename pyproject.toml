@@ -25,22 +25,22 @@ classifiers = [
     "Topic :: Office/Business :: Office Suites",
 ]
 dependencies = [
-    "langchain-core>=1.7.7",
-    "langchain-openai>=1.7.4",
-    "langchain-anthropic>=1.7.10",
-    "langchain-text-splitters>=1.1.3",
+    "langchain-core>=1.9.2",
+    "langchain-openai>=1.8.8",
+    "langchain-anthropic>=1.9.0",
+    "langchain-text-splitters>=1.2.0",
     "python-pptx>=1.0.2",
     "python-docx>=1.2.0",
-    "pypdf>=7.1.0",
+    "pypdf>=7.3.0",
     "pypdfium2>=5.15.2",
     "pillow>=12.3.0",
-    "pydantic>=2.14.3",
-    "pydantic-settings>=2.15.0",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
     "pywin32>=312; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
-ui = ["gradio>=6.32.0"]
+ui = ["gradio>=6.33.0"]
 mcp = ["mcp>=2.3.0"]
 all = ["txt2pptx[ui,mcp]"]
 
@@ -56,7 +56,7 @@ Issues = "https://github.com/blackbyte7/txt2pptx/issues"
 dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
-    "ruff>=0.17.5",
+    "ruff>=0.17.6",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -64,6 +64,8 @@ packages = ["src/txt2pptx"]
 
 [tool.uv]
 default-groups = ["dev"]
+# Transitive security floors (pip-audit, 2026-12): filelock < 4.3 has local lock-tampering advisories.
+constraint-dependencies = ["filelock>=4.3.0"]
 
 # ---------------------------------------------------------------- tooling ---
 

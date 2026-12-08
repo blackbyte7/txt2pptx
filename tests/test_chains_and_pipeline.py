@@ -193,12 +193,56 @@ def test_slugify():
     assert slugify("!!!") == "presentation"
 
 
-def test_cleanup_old_files(tmp_path):
-    old, new = tmp_path / "old.pptx", tmp_path / "new.pptx"
-    old.write_text("x")
-    new.write_text("y")
-    past = time.time() - 10 * 3600
-    os.utime(old, (past, past))
-    assert cleanup_old_files(tmp_path, 5) == 1
-    assert not old.exists() and new.exists()
+def _age(path, hours):
+    past = time.time() - hours * 3600
+    os.utime(path, (past, past))
+
+
+def test_cleanup_only_deletes_generated_files(tmp_path):
+    """Regression: the output dir may be shared with user files (e.g. ~/Documents) - never delete those."""
+    gen = "q1-review_20261101-120000_a1b2c3"
+    old_deck, old_pdf, new_deck = (
+        tmp_path / f"{gen}.pptx",
+        tmp_path / f"{gen}.pdf",
+        tmp_path / ("q1-review_20261207-090000_ffffff.pptx"),
+    )
+    user_files = [tmp_path / "Thesis.docx", tmp_path / "budget.pptx", tmp_path / "photos" / "img.png"]
+    images = tmp_path / f"{gen}_images"
+    images.mkdir()
+    (images / "slide_001.png").write_bytes(b"png")
+    mixed = tmp_path / "other_20261101-120000_abcdef_images"
+    mixed.mkdir()
+    (mixed / "slide_001.png").write_bytes(b"png")
+    (mixed / "keep-me.txt").write_text("user note")
+    for path in [old_deck, old_pdf, new_deck, *user_files]:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("x")
+    for path in [old_deck, old_pdf, *user_files, images / "slide_001.png", *mixed.iterdir()]:
+        _age(path, 1000)
+
+    assert cleanup_old_files(tmp_path, 5) == 3
+    assert not old_deck.exists() and not old_pdf.exists() and not images.exists()
+    assert new_deck.exists()
+    assert all(p.exists() for p in user_files)
+    assert (mixed / "keep-me.txt").exists() and (mixed / "slide_001.png").exists()
     assert cleanup_old_files(tmp_path, 0) == 0
+
+
+def test_service_output_names_are_recognised_by_cleanup(service, sample_outline):
+    from txt2pptx.exporters import GENERATED_NAME
+
+    result = service.build(sample_outline, export_formats=["html"], output_name="Überblick 2026: Q1/Q2!")
+    for path in result.all_files():
+        assert GENERATED_NAME.match(path.name), path.name
+
+
+def test_generate_from_file_reads_only_needed_text(
+    service, patch_llm, fake_llm_factory, outline_model, tmp_path
+):
+    service.settings.max_input_chars = 5_000
+    llm = patch_llm(fake_llm_factory({PresentationOutline: outline_model}))
+    src = tmp_path / "huge.txt"
+    src.write_text("z" * 100_000)
+    result = service.generate_from_file(src, GenerationOptions(provider="openai"))
+    assert any("truncated" in w for w in result.warnings)
+    assert "z" * 5_001 not in llm.prompts[0]

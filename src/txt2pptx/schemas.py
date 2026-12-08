@@ -45,11 +45,29 @@ _SLIDE_TYPE_ALIASES: dict[str, str] = {
 }
 
 
+# Hard limits that keep a single request from exhausting memory/CPU (also published in the JSON schema).
+MAX_SLIDES = 200
+MAX_ELEMENTS_PER_SLIDE = 8
+MAX_BULLETS = 30
+MAX_TABLE_COLUMNS = 20
+MAX_TABLE_ROWS = 200
+MAX_CHART_CATEGORIES = 100
+MAX_CHART_SERIES = 20
+MAX_TEXT_CHARS = 2_000
+MAX_NOTES_CHARS = 20_000
+
+
 class _Model(BaseModel):
     model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
 
 
-class ElementPosition(_Model):
+class _OutlineModel(_Model):
+    """Base for everything inside an outline: every string is capped at MAX_TEXT_CHARS by default."""
+
+    model_config = ConfigDict(str_max_length=MAX_TEXT_CHARS)
+
+
+class ElementPosition(_OutlineModel):
     """Explicit placement in inches, measured from the slide's top-left corner."""
 
     left_inches: float = Field(ge=0, le=20)
@@ -58,11 +76,11 @@ class ElementPosition(_Model):
     height_inches: float = Field(gt=0, le=20)
 
 
-class TextElement(_Model):
+class TextElement(_OutlineModel):
     element_type: Literal["text"] = "text"
     title: str | None = Field(None, description="Optional bold heading above the bullets.")
     bullet_points: list[str] = Field(
-        default_factory=list, description="Concise bullet points (max ~15 words)."
+        default_factory=list, max_length=MAX_BULLETS, description="Concise bullet points (max ~15 words)."
     )
     level: int = Field(0, ge=0, le=4, description="Indentation level of the bullets (0 = top level).")
     position: ElementPosition | None = None
@@ -71,17 +89,19 @@ class TextElement(_Model):
 Cell = str | int | float | None
 
 
-class TableElement(_Model):
+class TableElement(_OutlineModel):
     element_type: Literal["table"] = "table"
     title: str | None = None
-    headers: list[str] = Field(min_length=1, description="Column headers.")
-    rows: list[list[Cell]] = Field(min_length=1, description="Data rows; one value per header.")
+    headers: list[str] = Field(min_length=1, max_length=MAX_TABLE_COLUMNS, description="Column headers.")
+    rows: list[Annotated[list[Cell], Field(max_length=MAX_TABLE_COLUMNS)]] = Field(
+        min_length=1, max_length=MAX_TABLE_ROWS, description="Data rows; one value per header."
+    )
     position: ElementPosition | None = None
 
 
-class ChartSeries(_Model):
+class ChartSeries(_OutlineModel):
     name: str
-    values: list[float | None] = Field(description="One value per category.")
+    values: list[float | None] = Field(max_length=MAX_CHART_CATEGORIES, description="One value per category.")
 
     @field_validator("values", mode="before")
     @classmethod
@@ -91,13 +111,15 @@ class ChartSeries(_Model):
         return [_to_number(v) for v in values]
 
 
-class ChartElement(_Model):
+class ChartElement(_OutlineModel):
     element_type: Literal["chart"] = "chart"
     chart_type: ChartType = "column"
     title: str | None = None
-    categories: list[str] = Field(min_length=1, description="Category labels (x-axis or pie slices).")
+    categories: list[str] = Field(
+        min_length=1, max_length=MAX_CHART_CATEGORIES, description="Category labels (x-axis or pie slices)."
+    )
     series: list[ChartSeries] = Field(
-        min_length=1, description="Data series; pie/doughnut use only the first."
+        min_length=1, max_length=MAX_CHART_SERIES, description="Data series; pie/doughnut use only the first."
     )
     position: ElementPosition | None = None
 
@@ -123,7 +145,7 @@ class ChartElement(_Model):
         return value
 
 
-class ImagePlaceholderElement(_Model):
+class ImagePlaceholderElement(_OutlineModel):
     element_type: Literal["image_placeholder"] = "image_placeholder"
     description: str = Field(
         description="What image belongs here, e.g. 'team photo' or 'product screenshot'."
@@ -137,7 +159,7 @@ ContentElement = Annotated[
 ]
 
 
-class SlideOutline(_Model):
+class SlideOutline(_OutlineModel):
     title: str = Field(description="Short, specific slide title (max ~10 words).")
     subtitle: str | None = Field(None, description="Subtitle for title/section slides.")
     slide_type: SlideType = "content"
@@ -145,9 +167,13 @@ class SlideOutline(_Model):
         None, description="Override the layout derived from slide_type/content."
     )
     content_elements: list[ContentElement] = Field(
-        default_factory=list, description="At most 2 elements per slide renders best."
+        default_factory=list,
+        max_length=MAX_ELEMENTS_PER_SLIDE,
+        description="At most 2 elements per slide renders best.",
     )
-    speaker_notes: str | None = Field(None, description="What the presenter should say.")
+    speaker_notes: str | None = Field(
+        None, max_length=MAX_NOTES_CHARS, description="What the presenter should say."
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -177,7 +203,7 @@ class SlideOutline(_Model):
         return data
 
 
-class PresentationMetadata(_Model):
+class PresentationMetadata(_OutlineModel):
     title: str | None = Field(None, description="Deck title (used for file properties).")
     author: str | None = None
     target_audience: str | None = None
@@ -185,11 +211,11 @@ class PresentationMetadata(_Model):
     language: str | None = Field(None, description="Language of the slide text, e.g. 'en'.")
 
 
-class PresentationOutline(_Model):
+class PresentationOutline(_OutlineModel):
     """A complete, render-ready description of a slide deck."""
 
     metadata: PresentationMetadata = Field(default_factory=PresentationMetadata)
-    slides: list[SlideOutline] = Field(min_length=1)
+    slides: list[SlideOutline] = Field(min_length=1, max_length=MAX_SLIDES)
 
 
 # ---------------------------------------------------------------------------------------- reviews ----

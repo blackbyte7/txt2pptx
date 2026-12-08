@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 import shutil
 import subprocess
 import sys
@@ -273,21 +274,43 @@ class PresentationExporter:
         return target
 
 
+# Names produced by PresentationService._new_output_path(): <slug>_<YYYYMMDD-HHMMSS>_<6 hex>
+GENERATED_NAME = re.compile(r"^[\w-]+_\d{8}-\d{6}_[0-9a-f]{6}(?:\.(?:pptx|pdf|html)|_images)$", re.ASCII)
+_SLIDE_IMAGE = re.compile(r"^slide_\d{3,}\.png$")
+
+
 def cleanup_old_files(directory: Path, max_age_hours: float) -> int:
-    """Delete generated files older than *max_age_hours* (0 disables). Returns number of files removed."""
+    """Delete files *txt2pptx generated* in *directory* that are older than *max_age_hours*.
+
+    Only top-level entries whose names match :data:`GENERATED_NAME` are touched (decks, PDFs, HTML handouts
+    and ``*_images`` folders containing nothing but ``slide_NNN.png``). Anything else - including files a user
+    keeps in the same folder - is never deleted, so pointing the output directory at e.g. ``~/Documents`` is
+    safe. ``max_age_hours <= 0`` disables cleanup. Returns the number of files removed.
+    """
     if max_age_hours <= 0 or not directory.is_dir():
         return 0
     cutoff = time.time() - max_age_hours * 3600
     removed = 0
-    for path in sorted(directory.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        try:
-            if path.is_file() and path.stat().st_mtime < cutoff:
-                path.unlink()
-                removed += 1
-            elif path.is_dir() and not any(path.iterdir()):
-                path.rmdir()
-        except OSError:
+    for entry in directory.iterdir():
+        if not GENERATED_NAME.match(entry.name) or entry.is_symlink():
             continue
+        try:
+            if entry.is_file() and entry.stat().st_mtime < cutoff:
+                entry.unlink()
+                removed += 1
+            elif entry.is_dir() and entry.name.endswith("_images"):
+                children = list(entry.iterdir())
+                if not all(
+                    c.is_file() and not c.is_symlink() and _SLIDE_IMAGE.match(c.name) for c in children
+                ):
+                    continue  # someone put other things in there: leave the whole folder alone
+                if all(c.stat().st_mtime < cutoff for c in children):
+                    for child in children:
+                        child.unlink()
+                        removed += 1
+                    entry.rmdir()
+        except OSError as exc:
+            logger.debug("Cleanup skipped %s: %s", entry, exc)
     if removed:
         logger.info("Removed %d export file(s) older than %.0fh from %s", removed, max_age_hours, directory)
     return removed
