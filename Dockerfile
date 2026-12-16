@@ -4,7 +4,7 @@
 #   docker run --rm -p 7860:7860 -e OPENAI_API_KEY=... -v txt2pptx-data:/data txt2pptx
 #   docker run --rm -p 8000:8000 -v txt2pptx-data:/data txt2pptx mcp --transport streamable-http --host 0.0.0.0
 
-FROM python:3.13-slim AS builder
+FROM python:3.15-slim AS builder
 COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -21,7 +21,7 @@ COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --all-extras --no-editable
 
-FROM python:3.13-slim AS runtime
+FROM python:3.15-slim AS runtime
 # LibreOffice for PDF/PNG export; Carlito/Caladea are metric-compatible with Calibri/Cambria.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
