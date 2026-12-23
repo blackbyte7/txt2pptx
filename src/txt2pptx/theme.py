@@ -24,7 +24,8 @@ from txt2pptx.layout import (
     TITLE_TOP,
     Box,
 )
-from txt2pptx.templates import Template
+from txt2pptx.master import SCHEME_COLORS, TITLES, MasterFile, color_slots
+from txt2pptx.templates import FontSpec, Template
 
 HEADING_FONT = "+mj-lt"  # "the theme's heading font"
 BODY_FONT = "+mn-lt"
@@ -43,6 +44,9 @@ THEME_COLORS = {
     "accent6": MSO_THEME_COLOR.ACCENT_6,
 }
 
+_THEME_FONTS = {"heading": "a:majorFont", "body": "a:minorFont"}
+_TEXT_STYLES = {"heading": "p:titleStyle", "body": "p:bodyStyle"}
+
 COVER_BAR_TOP = Inches(4.02)
 COVER_CONTENT_TOP = Inches(5.3)
 _LAYOUT_TITLE, _LAYOUT_SECTION, _LAYOUT_TWO, _LAYOUT_COMPARISON = 0, 2, 3, 4
@@ -57,6 +61,69 @@ def apply_theme(prs: Any, template: Template) -> None:
         _scale(layout, prs.slide_width / Inches(10))
     _style_master(master, template)
     _place_layouts(prs)
+
+
+def apply_overrides(prs: Any, template: Template, master: MasterFile) -> None:
+    """Write the values that were changed in *template* into a presentation opened from *master*.
+
+    Everything else stays as the company's designers made it.
+    """
+    colors = {
+        role: value
+        for role in SCHEME_COLORS
+        if (value := getattr(template.colors, role)) and value.upper() != master.colors.get(role)
+    }
+    fonts: dict[str, tuple[FontSpec, FontSpec]] = {}
+    for role in ("heading", "body"):
+        original = FontSpec.model_validate(master.fonts[role])
+        if (font := getattr(template.fonts, role)) != original:
+            fonts[role] = (original, font)
+    if not colors and not fonts:
+        return
+    for slide_master in prs.slide_masters:
+        part = slide_master.part.part_related_by(RT.THEME)
+        root = parse_xml(part.blob)
+        slots = color_slots(slide_master)
+        for role, color in colors.items():
+            _set_color(root, slots[SCHEME_COLORS[role]], color)
+        for role, (original, font) in fonts.items():
+            if font.name != original.name:
+                _set_font(root, _THEME_FONTS[role], font.name)
+            _change_text_style(slide_master, role, original, font)
+        if "title" in colors:
+            _color_titles(slide_master)
+        part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def _change_text_style(slide_master: Any, role: str, original: FontSpec, font: FontSpec) -> None:
+    style = slide_master._element.find(f"{qn('p:txStyles')}/{qn(_TEXT_STYLES[role])}")
+    for run in style.iter(qn("a:defRPr")) if style is not None else ():
+        if font.size != original.size:
+            size = int(run.get("sz", original.size * 100)) * font.size / original.size
+            run.set("sz", str(round(size / 50) * 50))  # keeps the proportions of the levels
+        if font.bold != original.bold:
+            run.set("b", str(int(font.bold)))
+        if font.italic != original.italic:
+            run.set("i", str(int(font.italic)))
+    if font.name != original.name:  # it is in the theme now, so replace explicit fonts by references to it
+        styles = [style]
+        for container in (slide_master, *slide_master.slide_layouts):
+            for ph in container.placeholders:
+                if (ph.placeholder_format.type in TITLES) == (role == "heading"):
+                    styles.append(ph._element.find(f"{qn('p:txBody')}/{qn('a:lstStyle')}"))
+        for latin in (la for s in styles if s is not None for la in s.iter(qn("a:latin"))):
+            latin.set("typeface", HEADING_FONT if role == "heading" else BODY_FONT)
+
+
+def _color_titles(slide_master: Any) -> None:
+    run = slide_master._element.find(
+        f"{qn('p:txStyles')}/{qn('p:titleStyle')}/{qn('a:lvl1pPr')}/{qn('a:defRPr')}"
+    )
+    fill = run.find(qn("a:solidFill")) if run is not None else None
+    if fill is not None:
+        for child in list(fill):
+            fill.remove(child)
+        etree.SubElement(fill, qn("a:schemeClr"), val=SCHEME_COLORS["title"])
 
 
 def _write_theme(part: Any, template: Template) -> None:
@@ -76,18 +143,23 @@ def _write_theme(part: Any, template: Template) -> None:
     scheme = root.find(f".//{qn('a:clrScheme')}")
     scheme.set("name", template.name)
     for slot, color in slots.items():
-        element = scheme.find(qn(f"a:{slot}"))
-        for child in list(element):
-            element.remove(child)
-        etree.SubElement(element, qn("a:srgbClr"), val=color.lstrip("#").upper())
+        _set_color(root, slot, color)
     fonts = root.find(f".//{qn('a:fontScheme')}")
     fonts.set("name", template.name)
-    for tag, name in (
-        ("a:majorFont", template.fonts.heading.name),
-        ("a:minorFont", template.fonts.body.name),
-    ):
-        fonts.find(qn(tag)).find(qn("a:latin")).set("typeface", name)
+    _set_font(root, "a:majorFont", template.fonts.heading.name)
+    _set_font(root, "a:minorFont", template.fonts.body.name)
     part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def _set_color(theme: Any, slot: str, color: str) -> None:
+    element = theme.find(f".//{qn('a:clrScheme')}/{qn(f'a:{slot}')}")
+    for child in list(element):
+        element.remove(child)
+    etree.SubElement(element, qn("a:srgbClr"), val=color.lstrip("#").upper())
+
+
+def _set_font(theme: Any, tag: str, name: str) -> None:
+    theme.find(f".//{qn('a:fontScheme')}/{qn(tag)}/{qn('a:latin')}").set("typeface", name)
 
 
 def _scale(container: Any, factor: float) -> None:

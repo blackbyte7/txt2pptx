@@ -338,6 +338,14 @@ def test_four_by_three_template(render, sample_outline):
     assert prs.slide_width == Inches(10)
 
 
+def test_layouts_can_be_chosen_by_name(render):
+    slide = {"title": "x", "slide_type": "section"}
+    prs, result = render({"slides": [slide]}, layouts={"section_header": "Title Slide"})
+    assert prs.slides[0].slide_layout.name == "Title Slide" and result.warnings == []
+    prs, result = render({"slides": [slide]}, layouts={"section_header": "Nope"})
+    assert prs.slides[0].slide_layout.name == "Title Only" and "'Nope' unavailable" in result.warnings[0]
+
+
 def test_every_template_renders(render, sample_outline):
     for name in TemplateManager().names():
         _, result = render(sample_outline, template=name)

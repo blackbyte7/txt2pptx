@@ -51,7 +51,7 @@ def load_documents(
         )
 
     if suffix in {".docx", ".pptx"}:
-        _check_zip_container(path)
+        check_zip_container(path)
 
     loader = {
         ".txt": _load_text,
@@ -97,7 +97,7 @@ def _truncate(docs: list[Document], max_chars: int | None) -> list[Document]:
     return kept
 
 
-def _check_zip_container(path: Path) -> None:
+def check_zip_container(path: Path) -> None:
     """Reject Office files that would expand to an unreasonable size (decompression bombs)."""
     try:
         with zipfile.ZipFile(path) as archive:

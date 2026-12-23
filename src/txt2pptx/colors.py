@@ -39,6 +39,12 @@ def distance(a: str, b: str) -> float:
     return (squared / 9) ** 0.5
 
 
+def mix(a: str, b: str, share: float) -> str:
+    """Blend *share* of *b* into *a*."""
+    red, green, blue = (x + (y - x) * share for x, y in zip(parse(a), parse(b), strict=True))
+    return to_hex((red, green, blue))
+
+
 def extend_palette(accents: list[str], background: str, size: int) -> list[str]:
     """Keep *accents* and add derived colors that differ from all others and from *background*."""
     palette = [c.upper() for c in accents]

@@ -43,6 +43,14 @@ class Box:
             Inches(pos.height_inches),
         )
 
+    @property
+    def right(self) -> int:
+        return self.left + self.width
+
+    @property
+    def bottom(self) -> int:
+        return self.top + self.height
+
     def shrink_top(self, amount: int) -> Box:
         amount = min(amount, self.height // 2)
         return Box(self.left, self.top + amount, self.width, self.height - amount)

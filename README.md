@@ -22,6 +22,8 @@ You can export the result to PDF, PNG slide images, or an HTML handout.
 - **Your images.** Upload pictures or keep them in a folder, and the deck uses them by file name
 - **Templates:** `professional`, `creative`, `minimal`, `dark`, or your own JSON templates. Any value can be
   overridden per request
+- **Your company's PowerPoint master.** Drop a `.potx` or `.pptx` into the templates folder, and decks use its logo,
+  layouts, colors and fonts
 - **Edit, then rebuild.** Tweak the generated outline JSON and re-render without another LLM call
 - **Quality checks:** heuristic content analysis, plus an optional AI review
 - **Local models:** works with OpenAI-compatible servers, so documents can stay on your machine
@@ -169,6 +171,35 @@ and `font.heading` / `font.body` (`name`, `size`, `bold`, `italic`). Put your ow
 `TXT2PPTX_TEMPLATES_DIR` at it. A file whose name matches a built-in template overrides that template.
 See [`src/txt2pptx/builtin_templates`](src/txt2pptx/builtin_templates) for examples.
 
+#### Using a company's PowerPoint master
+
+Put the company's `.potx` (or any `.pptx`) into the same directory. `acme.potx` becomes the template `acme` in the web
+UI, on the command line (`-t acme`) and in the MCP server. The file is read when txt2pptx starts.
+
+- Text goes into the master's placeholders and keeps their position, font, size, color and bullets. Only text that
+  is too long is made smaller. Charts, tables and pictures take the place of a content placeholder.
+- Sample slides in the file are not copied into your decks.
+- Slide numbers appear where the layout has a field for them. The accent bar of the built-in templates is left out,
+  and so are footer and date.
+- The file may be as large as an upload (`TXT2PPTX_MAX_UPLOAD_MB`). Files with macros are not accepted.
+
+txt2pptx needs a layout for each kind of slide: `title_slide`, `title_content`, `section_header`, `two_content`,
+`comparison`, `title_only` and `blank`. It recognizes them by PowerPoint's layout type, then by name (English, German,
+French, Spanish), then by their placeholders. If the file has several slide masters, it looks at the first one. If a
+kind is missing, the closest layout is used and the result contains a warning. To choose yourself, add a JSON file with
+the same name (`acme.json`):
+
+```json
+{
+  "description": "Acme corporate design",
+  "layouts": {"section_header": "Chapter blue", "two_content": 7}
+}
+```
+
+Layouts are given by the name shown in PowerPoint, or by their position (starting at 0) if a name occurs twice. The
+file can also contain `colors` and `font`, which then change the master's theme. Colors and fonts that a layout sets
+directly instead of using the theme may not follow. The slide size always comes from the PowerPoint file.
+
 ### Outline format
 
 The renderer accepts a `PresentationOutline`. Print its JSON schema with `txt2pptx schema`. A complete example is
@@ -239,6 +270,8 @@ src/txt2pptx/
   llm.py             chat models for each provider, readable provider errors
   chains.py          LLM calls with native structured output
   pptx_generator.py  deterministic outline -> .pptx renderer
+  master.py          reads a company's PowerPoint master and finds its layouts
+  master_generator.py renders into such a master
   layout.py          text measurement, font fitting, table and grid layout
   theme.py           writes a template into the PowerPoint theme and layouts
   colors.py          contrast checks and derived chart colors

@@ -69,7 +69,7 @@ DEFAULT_LAYOUT_INDEX = {
     "title_only": 5,
     "blank": 6,
 }
-_COVER_LAYOUTS = {"title_slide", "section_header"}
+COVER_LAYOUTS = {"title_slide", "section_header"}
 _TEXT_INSET = Inches(0.1)  # default left/right margin inside text boxes
 
 CHART_TYPES = {
@@ -97,34 +97,37 @@ class RenderResult:
 
 @dataclass
 class _Font:
-    """Text style: *name* is a theme font reference, *color* a template color role."""
+    """Text style: *name* is a theme font reference, *color* a template color role. ``None`` = inherited."""
 
-    name: str
-    size: float
-    color: str = "text"
-    bold: bool = False
-    italic: bool = False
+    name: str | None
+    size: float | None
+    color: str | None = "text"
+    bold: bool | None = False
+    italic: bool | None = False
 
 
 class PPTXGenerator:
-    """Render outlines with a :class:`~txt2pptx.templates.Template`."""
+    """Render outlines with a :class:`~txt2pptx.templates.Template`.
+
+    :func:`txt2pptx.master_generator.create_generator` also supports templates that are PowerPoint files.
+    """
 
     def __init__(self, template: Template | None = None, images: ImageLibrary | None = None):
         self.template = template or Template(name="default")
         self.images = images or ImageLibrary()
         self.colors = self.template.colors
         self.fonts = self.template.fonts
-        self.layout_index = {**DEFAULT_LAYOUT_INDEX, **self.template.layouts}
+        self.theme_colors = THEME_COLORS
+        self.heading_font = HEADING_FONT
+        self.body_font = BODY_FONT
+        self.element_title_color = "title"
         self.warnings: list[str] = []
         self._language: str | None = None
 
     # ----------------------------------------------------------------------------------- public --
     def build(self, outline: PresentationOutline) -> RenderResult:
         self.warnings = []
-        prs = Presentation()
-        prs.slide_width, prs.slide_height = SLIDE_SIZES[self.template.aspect_ratio]
-        apply_theme(prs, self.template)
-
+        prs = self._open_presentation()
         meta = outline.metadata
         props = prs.core_properties
         props.title = (meta.title or outline.slides[0].title)[:255]
@@ -159,6 +162,15 @@ class PPTXGenerator:
         result.presentation.save(str(path))
         return result
 
+    def _open_presentation(self) -> Any:
+        """An empty presentation with the template's design."""
+        if self.template.master is not None:
+            raise TypeError("This template is a PowerPoint file; use create_generator() to render it")
+        prs = Presentation()
+        prs.slide_width, prs.slide_height = SLIDE_SIZES[self.template.aspect_ratio]
+        apply_theme(prs, self.template)
+        return prs
+
     # ----------------------------------------------------------------------------------- slides --
     def _warn(self, slide_number: int, message: str) -> None:
         text = f"Slide {slide_number}: {message}"
@@ -177,15 +189,20 @@ class PPTXGenerator:
             return {1: "title_content", 2: "two_content"}.get(len(elements), "title_only")
         return "title_only"
 
+    def _find_layout(self, prs: Any, kind: str, number: int) -> Any:
+        layouts = prs.slide_layouts
+        reference = self.template.layouts.get(kind, DEFAULT_LAYOUT_INDEX[kind])
+        for index, layout in enumerate(layouts):
+            if reference in (index, layout.name):
+                return layout
+        self._warn(number, f"layout {reference!r} unavailable; using 'title_only'")
+        return layouts[DEFAULT_LAYOUT_INDEX["title_only"]]
+
     def _add_slide(self, prs: Any, data: SlideOutline, number: int) -> list[TableElement]:
         """Add one slide; returns the table rows that did not fit, as tables for continuation slides."""
         layout_name = self._choose_layout(data)
-        index = self.layout_index.get(layout_name, DEFAULT_LAYOUT_INDEX["title_only"])
-        if not 0 <= index < len(prs.slide_layouts):
-            self._warn(number, f"layout index {index} unavailable; using 'title_only'")
-            index = DEFAULT_LAYOUT_INDEX["title_only"]
-        slide = prs.slides.add_slide(prs.slide_layouts[index])
-        is_cover = layout_name in _COVER_LAYOUTS
+        slide = prs.slides.add_slide(self._find_layout(prs, layout_name, number))
+        is_cover = layout_name in COVER_LAYOUTS
         used: set[int] = set()
 
         title = slide.shapes.title
@@ -202,10 +219,7 @@ class PPTXGenerator:
         elements: list[AnyElement] = list(data.content_elements)
         subtitle = data.subtitle
         if is_cover:
-            if subtitle is None and elements and isinstance(elements[0], TextElement):
-                first = elements.pop(0)
-                assert isinstance(first, TextElement)
-                subtitle = "\n".join(filter(None, [first.title, *first.bullet_points]))
+            subtitle, elements = cover_content(data)
             target = next(
                 (ph for ph in slide.placeholders if ph.placeholder_format.type in _COVER_TEXT_TYPES), None
             )
@@ -238,18 +252,29 @@ class PPTXGenerator:
             else:
                 overflow = self._render_free_form(slide, elements, number, area)
 
-        self._remove_unused_placeholders(slide, used)
+        self._finish_slide(slide, data, number, used, is_cover=is_cover)
+        return overflow
+
+    def _finish_slide(
+        self, slide: Any, data: SlideOutline, number: int, used: set[int], *, is_cover: bool
+    ) -> None:
+        for ph in list(slide.placeholders):
+            if ph.placeholder_format.idx not in used:
+                ph._element.getparent().remove(ph._element)
         if data.speaker_notes:
-            slide.notes_slide.notes_text_frame.text = data.speaker_notes
+            notes = slide.notes_slide.notes_text_frame
+            if notes is None:
+                self._warn(number, "speaker notes skipped (the template's notes page has no text field)")
+            else:
+                notes.text = data.speaker_notes
         if not is_cover:
             self._add_slide_number(slide, number)
-        return overflow
 
     # ------------------------------------------------------------------------------- decoration --
     def _add_accent_bar(self, prs: Any, slide: Any, layout_name: str) -> None:
         width = Inches(1.1)
         left = int((prs.slide_width - width) / 2) if layout_name == "title_slide" else MARGIN_X + _TEXT_INSET
-        top = COVER_BAR_TOP if layout_name in _COVER_LAYOUTS else ACCENT_BAR_TOP
+        top = COVER_BAR_TOP if layout_name in COVER_LAYOUTS else ACCENT_BAR_TOP
         bar = slide.shapes.add_shape(MSO_AUTO_SHAPE_TYPE.RECTANGLE, left, top, width, Inches(0.06))
         bar.name = "Accent Bar"
         _remove_effects(bar)
@@ -271,36 +296,36 @@ class PPTXGenerator:
         if source is None:
             return
         element = copy.deepcopy(source._element)
-        for paragraph in element.txBody.findall(qn("a:p")):
-            element.txBody.remove(paragraph)
-        element.txBody.append(
-            parse_xml(
-                f'<a:p {nsdecls("a")}><a:fld id="{{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}}" type="slidenum">'
-                f"<a:rPr/><a:t>{number}</a:t></a:fld></a:p>"
+        fields = [f for f in element.txBody.iter(qn("a:fld")) if f.get("type") == "slidenum"]
+        for text in (t for f in fields for t in f.findall(qn("a:t"))):
+            text.text = str(number)  # keeps what is around the number, e.g. "Page 3"
+        if not fields:
+            for paragraph in element.txBody.findall(qn("a:p")):
+                element.txBody.remove(paragraph)
+            element.txBody.append(
+                parse_xml(
+                    f'<a:p {nsdecls("a")}><a:fld id="{{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}}" '
+                    f'type="slidenum"><a:rPr/><a:t>{number}</a:t></a:fld></a:p>'
+                )
             )
-        )
         element.xpath(".//p:cNvPr")[0].set("id", str(max(s.shape_id for s in slide.shapes) + 1))
         slide.shapes._spTree.append(element)
-
-    def _remove_unused_placeholders(self, slide: Any, used: set[int]) -> None:
-        for ph in list(slide.placeholders):
-            if ph.placeholder_format.idx not in used:
-                ph._element.getparent().remove(ph._element)
 
     # -------------------------------------------------------------------------------------- text --
     def _paint(self, color: Any, role: str) -> None:
         """Set a python-pptx color to a template role, as a theme color where one exists."""
-        if role in THEME_COLORS:
-            color.theme_color = THEME_COLORS[role]
+        if role in self.theme_colors:
+            color.theme_color = self.theme_colors[role]
         else:
             color.rgb = RGBColor.from_string(getattr(self.colors, role).lstrip("#").upper())
 
     def _style(self, font: Any, spec: _Font) -> None:
         font.name = spec.name
-        font.size = Pt(spec.size)
+        font.size = None if spec.size is None else Pt(spec.size)
         font.bold = spec.bold
         font.italic = spec.italic
-        self._paint(font.color, spec.color)
+        if spec.color is not None:
+            self._paint(font.color, spec.color)
 
     def _write(self, paragraph: Any, text: str, spec: _Font) -> None:
         for i, line in enumerate(text.split("\n")):
@@ -315,7 +340,7 @@ class PPTXGenerator:
     def _body_font(self, size: float, **overrides: Any) -> _Font:
         body = self.fonts.body
         return _Font(
-            **{"name": BODY_FONT, "size": size, "bold": body.bold, "italic": body.italic, **overrides}
+            **{"name": self.body_font, "size": size, "bold": body.bold, "italic": body.italic, **overrides}
         )
 
     def _fill_title(self, shape: Any, text: str, *, extra_size: float) -> None:
@@ -328,7 +353,7 @@ class PPTXGenerator:
         size = fit_font_size(
             [(text, 0)], width, shape.height, heading.size + extra_size, min_pt=18, line_spacing=1.1
         )
-        spec = _Font(HEADING_FONT, size, "title", heading.bold, heading.italic)
+        spec = _Font(self.heading_font, size, "title", heading.bold, heading.italic)
         self._write(tf.paragraphs[0], text, spec)
 
     def _fill_subtitle(self, shape: Any, text: str, size: float) -> None:
@@ -342,6 +367,10 @@ class PPTXGenerator:
             _set_bullet(p, None)
             self._write(p, line, self._body_font(size, color="text_light"))
 
+    def _text_size(self, box: Box) -> float:
+        """Preferred size of body text in *box*."""
+        return self.fonts.body.size
+
     def _fill_text(self, tf: Any, element: TextElement, box: Box, in_placeholder: bool) -> None:
         tf.word_wrap = True
         tf.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
@@ -350,7 +379,7 @@ class PPTXGenerator:
 
         bullets = [b for b in element.bullet_points if b.strip()]
         lines = ([(element.title, 0)] if element.title else []) + [(b, element.level + 1) for b in bullets]
-        size = fit_font_size(lines, box.width, box.height, self.fonts.body.size, min_pt=11)
+        size = fit_font_size(lines, box.width, box.height, self._text_size(box), min_pt=11)
         paragraphs = iter([tf.paragraphs[0]])
 
         def next_paragraph() -> Any:
@@ -360,7 +389,9 @@ class PPTXGenerator:
             p = next_paragraph()
             _set_bullet(p, None)
             p.space_after = Pt(6)
-            self._write(p, element.title, self._body_font(size + 2, color="title", bold=True))
+            self._write(
+                p, element.title, self._body_font(size + 2, color=self.element_title_color, bold=True)
+            )
 
         for text in bullets:
             p = next_paragraph()
@@ -377,24 +408,28 @@ class PPTXGenerator:
         boxes = iter(grid_boxes(area, [e for e in elements if e.position is None]))
         for element in elements:
             box = Box.from_position(element.position) if element.position else next(boxes)
-            try:
-                if isinstance(element, TextElement):
-                    shape = slide.shapes.add_textbox(box.left, box.top, box.width, box.height)
-                    self._fill_text(shape.text_frame, element, box, in_placeholder=False)
-                elif isinstance(element, TableElement):
-                    rest = self._add_table(slide, element, box, number)
-                    if rest is not None:
-                        overflow.append(rest)
-                elif isinstance(element, ChartElement):
-                    self._add_chart(slide, element, box, number)
-                elif isinstance(element, ImageElement):
-                    self._add_image(slide, element, box, number)
-                else:
-                    self._add_image_placeholder(slide, element.description, box)
-            except Exception as exc:
-                logger.exception("Element rendering failed on slide %d", number)
-                self._warn(number, f"{element.element_type} element skipped ({exc})")
+            overflow += self._render_element(slide, element, box, number)
         return overflow
+
+    def _render_element(self, slide: Any, element: AnyElement, box: Box, number: int) -> list[TableElement]:
+        """Draw *element* into *box*; returns the rest of a table that did not fit."""
+        try:
+            if isinstance(element, TextElement):
+                shape = slide.shapes.add_textbox(box.left, box.top, box.width, box.height)
+                self._fill_text(shape.text_frame, element, box, in_placeholder=False)
+            elif isinstance(element, TableElement):
+                rest = self._add_table(slide, element, box, number)
+                return [] if rest is None else [rest]
+            elif isinstance(element, ChartElement):
+                self._add_chart(slide, element, box, number)
+            elif isinstance(element, ImageElement):
+                self._add_image(slide, element, box, number)
+            else:
+                self._add_image_placeholder(slide, element.description, box)
+        except Exception as exc:
+            logger.exception("Element rendering failed on slide %d", number)
+            self._warn(number, f"{element.element_type} element skipped ({exc})")
+        return []
 
     def _add_caption(self, slide: Any, text: str, box: Box) -> Box:
         height = Inches(0.42)
@@ -489,13 +524,13 @@ class PPTXGenerator:
         names = ", ".join(s.name for s in series)
         _set_alt_text(graphic, f"{element.title or names} ({kind.replace('_', ' ')} chart: {names})")
         chart = graphic.chart
-        self._style(chart.font, _Font(BODY_FONT, 12))
+        self._style(chart.font, _Font(self.body_font, 12))
 
         chart.has_title = bool(element.title)
         if element.title:
             title = chart.chart_title.text_frame
             title.text = element.title
-            self._style(title.paragraphs[0].runs[0].font, _Font(BODY_FONT, 16, bold=True))
+            self._style(title.paragraphs[0].runs[0].font, _Font(self.body_font, 16, bold=True))
 
         chart.has_legend = is_pie or len(series) > 1
         if chart.has_legend:
@@ -607,6 +642,15 @@ class PPTXGenerator:
 
 
 # --------------------------------------------------------------------------------------- helpers ----
+
+
+def cover_content(slide: SlideOutline) -> tuple[str | None, list[AnyElement]]:
+    """Subtitle of a title or section slide (its first text, if none is set), and the remaining elements."""
+    elements: list[AnyElement] = list(slide.content_elements)
+    if slide.subtitle is not None or not elements or not isinstance(elements[0], TextElement):
+        return slide.subtitle, elements
+    first = elements[0]
+    return "\n".join(filter(None, [first.title, *first.bullet_points])), elements[1:]
 
 
 def _continuation(slide: SlideOutline, tables: list[TableElement], part: int) -> SlideOutline:

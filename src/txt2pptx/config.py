@@ -95,7 +95,9 @@ class Settings(BaseSettings):
     output_dir: Path = Path("exports")
     cache_dir: Path = Path("cache")
     log_dir: Path | None = Path("logs")
-    templates_dir: Path | None = Field(None, description="Optional directory with extra *.json templates.")
+    templates_dir: Path | None = Field(
+        None, description="Optional directory with extra templates: *.json, *.potx or *.pptx files."
+    )
     images_dir: Path | None = Field(
         Path("images"), description="Images that outlines may reference by file name (used if it exists)."
     )

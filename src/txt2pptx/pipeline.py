@@ -27,7 +27,7 @@ from txt2pptx.exporters import GENERATED_NAME, PresentationExporter, cleanup_old
 from txt2pptx.images import ImageLibrary
 from txt2pptx.llm import create_chat_model, resolve_provider
 from txt2pptx.loaders import load_documents, load_text
-from txt2pptx.pptx_generator import PPTXGenerator
+from txt2pptx.master_generator import create_generator
 from txt2pptx.rag import DocumentationIndex, openai_embeddings
 from txt2pptx.sandbox import execute_presentation_code
 from txt2pptx.schemas import AnalysisReport, PresentationOutline, QualityReview, TokenUsage
@@ -89,7 +89,7 @@ class PresentationService:
         self.settings = settings or get_settings()
         s = self.settings
         templates_dir = s.resolve(s.templates_dir) if s.templates_dir else None
-        self.templates = TemplateManager(templates_dir)
+        self.templates = TemplateManager(templates_dir, max_master_bytes=s.max_upload_mb * 1024 * 1024)
         self.output_dir = s.output_path
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.exporter = PresentationExporter(self.output_dir)
@@ -123,7 +123,7 @@ class PresentationService:
             outline = PresentationOutline.model_validate(outline)
         tpl = self.templates.customize(template, template_overrides)
         path = self._new_output_path(output_name or outline.metadata.title or outline.slides[0].title)
-        render = PPTXGenerator(tpl, self._images(images)).save(outline, path)
+        render = create_generator(tpl, self._images(images)).save(outline, path)
         result = PresentationResult(
             pptx_path=path.resolve(),
             slide_count=len(render.presentation.slides),  # long tables add continuation slides
@@ -268,6 +268,10 @@ class PresentationService:
     ) -> PresentationResult:
         structured = self.settings.llm_structured_output
         tpl = self.templates.customize(options.template, options.template_overrides)
+        if tpl.master:
+            warnings.append(
+                "Code mode only uses the colors and fonts of a PowerPoint master, not its layouts"
+            )
         progress(0.15, "Writing python-pptx code")
         generated = generate_code(
             llm,
