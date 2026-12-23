@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import logging
-import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,24 +17,48 @@ from pptx.enum.chart import XL_CHART_TYPE, XL_DATA_LABEL_POSITION, XL_LEGEND_POS
 from pptx.enum.dml import MSO_LINE_DASH_STYLE
 from pptx.enum.shapes import MSO_AUTO_SHAPE_TYPE, PP_PLACEHOLDER
 from pptx.enum.text import MSO_AUTO_SIZE, MSO_VERTICAL_ANCHOR, PP_PARAGRAPH_ALIGNMENT
-from pptx.oxml.ns import qn
-from pptx.util import Emu, Inches, Pt
+from pptx.oxml import parse_xml
+from pptx.oxml.ns import nsdecls, qn
+from pptx.util import Inches, Pt
 
+from txt2pptx.images import ImageError, ImageLibrary
+from txt2pptx.layout import (
+    ACCENT_BAR_TOP,
+    CONTENT_TOP,
+    CONTENT_TOP_WITH_SUBTITLE,
+    MARGIN_BOTTOM,
+    MARGIN_X,
+    SUBTITLE_TOP,
+    TITLE_HEIGHT,
+    TITLE_TOP,
+    Box,
+    fit_font_size,
+    grid_boxes,
+    layout_table,
+)
 from txt2pptx.schemas import (
     ChartElement,
-    ElementPosition,
+    ImageElement,
     ImagePlaceholderElement,
     PresentationOutline,
     SlideOutline,
     TableElement,
     TextElement,
 )
-from txt2pptx.templates import FontSpec, Template
+from txt2pptx.templates import Template
+from txt2pptx.theme import (
+    BODY_FONT,
+    COVER_BAR_TOP,
+    COVER_CONTENT_TOP,
+    HEADING_FONT,
+    THEME_COLORS,
+    apply_theme,
+)
 
 logger = logging.getLogger(__name__)
 
 SLIDE_SIZES = {"16:9": (Inches(13.333), Inches(7.5)), "4:3": (Inches(10), Inches(7.5))}
-_DEFAULT_TEMPLATE_WIDTH = Inches(10)  # geometry of python-pptx's built-in layouts
+MAX_RENDERED_SLIDES = 400  # outline slides plus continuation slides for long tables
 
 DEFAULT_LAYOUT_INDEX = {
     "title_slide": 0,
@@ -44,6 +69,8 @@ DEFAULT_LAYOUT_INDEX = {
     "title_only": 5,
     "blank": 6,
 }
+_COVER_LAYOUTS = {"title_slide", "section_header"}
+_TEXT_INSET = Inches(0.1)  # default left/right margin inside text boxes
 
 CHART_TYPES = {
     "bar": XL_CHART_TYPE.BAR_CLUSTERED,
@@ -55,34 +82,11 @@ CHART_TYPES = {
     "doughnut": XL_CHART_TYPE.DOUGHNUT,
     "area": XL_CHART_TYPE.AREA,
 }
-_BODY_PLACEHOLDER_TYPES = {PP_PLACEHOLDER.BODY, PP_PLACEHOLDER.OBJECT, PP_PLACEHOLDER.SUBTITLE}
-_TITLE_PLACEHOLDER_TYPES = {PP_PLACEHOLDER.TITLE, PP_PLACEHOLDER.CENTER_TITLE}
+_COVER_TEXT_TYPES = {PP_PLACEHOLDER.SUBTITLE, PP_PLACEHOLDER.BODY}
+_LANGUAGE_TAG = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
+_NUMERIC_CELL = re.compile(r"[-+(]?[$€£¥]?\s?[-+]?\d[\d.,\s]*\s?(%|[kKmMbB]|[$€£¥])?\)?")
 
-MARGIN_X = Inches(0.6)
-CONTENT_TOP = Inches(1.75)
-MARGIN_BOTTOM = Inches(0.55)
-GUTTER = Inches(0.35)
-
-
-@dataclass
-class Box:
-    left: int
-    top: int
-    width: int
-    height: int
-
-    @classmethod
-    def from_position(cls, pos: ElementPosition) -> Box:
-        return cls(
-            Inches(pos.left_inches),
-            Inches(pos.top_inches),
-            Inches(pos.width_inches),
-            Inches(pos.height_inches),
-        )
-
-    def shrink_top(self, amount: int) -> Box:
-        amount = min(amount, self.height // 2)
-        return Box(self.left, self.top + amount, self.width, self.height - amount)
+AnyElement = TextElement | TableElement | ChartElement | ImageElement | ImagePlaceholderElement
 
 
 @dataclass
@@ -91,40 +95,62 @@ class RenderResult:
     warnings: list[str] = field(default_factory=list)
 
 
-def _rgb(hex_color: str) -> RGBColor:
-    return RGBColor.from_string(hex_color.lstrip("#").upper())
+@dataclass
+class _Font:
+    """Text style: *name* is a theme font reference, *color* a template color role."""
+
+    name: str
+    size: float
+    color: str = "text"
+    bold: bool = False
+    italic: bool = False
 
 
 class PPTXGenerator:
     """Render outlines with a :class:`~txt2pptx.templates.Template`."""
 
-    def __init__(self, template: Template | None = None):
+    def __init__(self, template: Template | None = None, images: ImageLibrary | None = None):
         self.template = template or Template(name="default")
+        self.images = images or ImageLibrary()
         self.colors = self.template.colors
         self.fonts = self.template.fonts
         self.layout_index = {**DEFAULT_LAYOUT_INDEX, **self.template.layouts}
         self.warnings: list[str] = []
+        self._language: str | None = None
 
     # ----------------------------------------------------------------------------------- public --
     def build(self, outline: PresentationOutline) -> RenderResult:
         self.warnings = []
         prs = Presentation()
         prs.slide_width, prs.slide_height = SLIDE_SIZES[self.template.aspect_ratio]
-        self._x_scale = prs.slide_width / _DEFAULT_TEMPLATE_WIDTH
+        apply_theme(prs, self.template)
 
         meta = outline.metadata
         props = prs.core_properties
         props.title = (meta.title or outline.slides[0].title)[:255]
-        props.author = meta.author or "txt2pptx"
-        if meta.language:
-            props.language = meta.language
+        props.author = (meta.author or "txt2pptx")[:255]
+        self._language = None
+        if meta.language and _LANGUAGE_TAG.fullmatch(meta.language):
+            self._language = props.language = meta.language
 
-        for number, slide in enumerate(outline.slides, start=1):
-            try:
-                self._add_slide(prs, slide, number, total=len(outline.slides))
-            except Exception as exc:  # keep going; report instead of corrupting the deck
-                logger.exception("Slide %d failed", number)
-                self._warn(number, f"could not be rendered completely ({exc})")
+        for slide in outline.slides:
+            pending: SlideOutline | None = slide
+            part = 1
+            while pending is not None:
+                if len(prs.slides) >= MAX_RENDERED_SLIDES:
+                    self.warnings.append(
+                        f"Deck limited to {MAX_RENDERED_SLIDES} slides, the rest was dropped"
+                    )
+                    return RenderResult(prs, list(self.warnings))
+                number = len(prs.slides) + 1
+                overflow: list[TableElement] = []
+                try:
+                    overflow = self._add_slide(prs, pending, number)
+                except Exception as exc:  # keep going; report instead of corrupting the deck
+                    logger.exception("Slide %d failed", number)
+                    self._warn(number, f"could not be rendered completely ({exc})")
+                part += 1
+                pending = _continuation(slide, overflow, part) if overflow else None
         return RenderResult(prs, list(self.warnings))
 
     def save(self, outline: PresentationOutline, path: Path) -> RenderResult:
@@ -136,7 +162,7 @@ class PPTXGenerator:
     # ----------------------------------------------------------------------------------- slides --
     def _warn(self, slide_number: int, message: str) -> None:
         text = f"Slide {slide_number}: {message}"
-        logger.warning(text)
+        logger.info(text)  # returned to the caller, which decides how to show it
         self.warnings.append(text)
 
     def _choose_layout(self, slide: SlideOutline) -> str:
@@ -147,175 +173,184 @@ class PPTXGenerator:
         if slide.slide_type == "section":
             return "section_header"
         elements = slide.content_elements
-        free = [e for e in elements if e.position is None]
-        if not elements:
-            return "title_only"
-        if len(free) == len(elements) and all(isinstance(e, TextElement) for e in elements):
-            if len(elements) == 1:
-                return "title_content"
-            if len(elements) == 2:
-                return "two_content"
+        if elements and all(isinstance(e, TextElement) and e.position is None for e in elements):
+            return {1: "title_content", 2: "two_content"}.get(len(elements), "title_only")
         return "title_only"
 
-    def _add_slide(self, prs: Any, data: SlideOutline, number: int, total: int) -> None:
+    def _add_slide(self, prs: Any, data: SlideOutline, number: int) -> list[TableElement]:
+        """Add one slide; returns the table rows that did not fit, as tables for continuation slides."""
         layout_name = self._choose_layout(data)
         index = self.layout_index.get(layout_name, DEFAULT_LAYOUT_INDEX["title_only"])
-        if index >= len(prs.slide_layouts):
+        if not 0 <= index < len(prs.slide_layouts):
             self._warn(number, f"layout index {index} unavailable; using 'title_only'")
             index = DEFAULT_LAYOUT_INDEX["title_only"]
         slide = prs.slides.add_slide(prs.slide_layouts[index])
-        self._scale_placeholders(slide)
-        self._apply_background(slide)
-
+        is_cover = layout_name in _COVER_LAYOUTS
         used: set[int] = set()
-        title_ph = next(
-            (ph for ph in slide.placeholders if ph.placeholder_format.type in _TITLE_PLACEHOLDER_TYPES), None
-        )
-        is_cover = layout_name in {"title_slide", "section_header"}
-        title_size = self.fonts.heading.size + (8 if layout_name == "title_slide" else 0)
-        if title_ph is not None:
-            self._fill_title(title_ph, data.title, title_size, center=layout_name == "title_slide")
-            used.add(title_ph.placeholder_format.idx)
+
+        title = slide.shapes.title
+        if title is not None:
+            used.add(title.placeholder_format.idx)
         else:
-            box = Box(MARGIN_X, Inches(0.35), prs.slide_width - 2 * MARGIN_X, Inches(1.2))
-            tb = slide.shapes.add_textbox(box.left, box.top, box.width, box.height)
-            tb.name = "Title"
-            self._fill_title(tb, data.title, title_size, center=False)
+            title = slide.shapes.add_textbox(
+                MARGIN_X, TITLE_TOP, prs.slide_width - 2 * MARGIN_X, TITLE_HEIGHT
+            )
+            title.name = "Title"
+            title.text_frame.vertical_anchor = MSO_VERTICAL_ANCHOR.BOTTOM
+        self._fill_title(title, data.title, extra_size=8 if layout_name == "title_slide" else 0)
 
-        body_phs = [ph for ph in slide.placeholders if ph.placeholder_format.type in _BODY_PLACEHOLDER_TYPES]
-        elements = list(data.content_elements)
-
+        elements: list[AnyElement] = list(data.content_elements)
+        subtitle = data.subtitle
         if is_cover:
-            subtitle = data.subtitle
             if subtitle is None and elements and isinstance(elements[0], TextElement):
                 first = elements.pop(0)
+                assert isinstance(first, TextElement)
                 subtitle = "\n".join(filter(None, [first.title, *first.bullet_points]))
-            if subtitle and body_phs:
-                self._fill_plain(body_phs[0], subtitle)
-                used.add(body_phs[0].placeholder_format.idx)
+            target = next(
+                (ph for ph in slide.placeholders if ph.placeholder_format.type in _COVER_TEXT_TYPES), None
+            )
+            if subtitle and target is not None:
+                self._fill_subtitle(target, subtitle, self.fonts.body.size + 2)
+                used.add(target.placeholder_format.idx)
+            top = COVER_CONTENT_TOP
         else:
-            if data.subtitle:
-                elements.insert(0, TextElement(bullet_points=[data.subtitle]))
-            self._add_accent_bar(slide, title_ph)
+            top = CONTENT_TOP
+            if subtitle:
+                box = slide.shapes.add_textbox(
+                    MARGIN_X, SUBTITLE_TOP, prs.slide_width - 2 * MARGIN_X, Inches(0.45)
+                )
+                box.name = "Subtitle"
+                self._fill_subtitle(box, subtitle, 16)
+                top = CONTENT_TOP_WITH_SUBTITLE
+        self._add_accent_bar(prs, slide, layout_name)
 
+        area = Box(MARGIN_X, top, prs.slide_width - 2 * MARGIN_X, prs.slide_height - top - MARGIN_BOTTOM)
+        overflow: list[TableElement] = []
         if elements:
-            all_text_free = all(isinstance(e, TextElement) and e.position is None for e in elements)
-            if all_text_free and not is_cover and len(body_phs) >= len(elements):
-                for element, ph in zip(elements, body_phs, strict=False):
+            bodies = [ph for ph in slide.placeholders if ph.placeholder_format.type == PP_PLACEHOLDER.OBJECT]
+            texts = [e for e in elements if isinstance(e, TextElement) and e.position is None]
+            if not is_cover and len(texts) == len(elements) and len(bodies) >= len(texts):
+                for element, ph in zip(texts, bodies, strict=False):
+                    if top != CONTENT_TOP:
+                        ph.left, ph.top, ph.width, ph.height = ph.left, top, ph.width, area.height
                     self._fill_text(ph.text_frame, element, Box(ph.left, ph.top, ph.width, ph.height), True)
                     used.add(ph.placeholder_format.idx)
             else:
-                self._render_free_form(prs, slide, elements, number, cover=is_cover)
+                overflow = self._render_free_form(slide, elements, number, area)
 
         self._remove_unused_placeholders(slide, used)
         if data.speaker_notes:
             slide.notes_slide.notes_text_frame.text = data.speaker_notes
         if not is_cover:
-            self._add_slide_number(prs, slide, number, total)
+            self._add_slide_number(slide, number)
+        return overflow
 
     # ------------------------------------------------------------------------------- decoration --
-    def _scale_placeholders(self, slide: Any) -> None:
-        if math.isclose(self._x_scale, 1.0):
-            return
-        for ph in slide.placeholders:
-            # Read all inherited values first: assigning any one of them creates the slide's own <a:xfrm>,
-            # after which the remaining properties no longer inherit from the layout (they read as 0).
-            left, top, width, height = ph.left, ph.top, ph.width, ph.height
-            if None in (left, top, width, height):
-                continue
-            ph.left, ph.width = int(left * self._x_scale), int(width * self._x_scale)
-            ph.top, ph.height = top, height
-
-    def _apply_background(self, slide: Any) -> None:
-        fill = slide.background.fill
-        fill.solid()
-        fill.fore_color.rgb = _rgb(self.colors.background)
-
-    def _add_accent_bar(self, slide: Any, title_ph: Any) -> None:
-        left = title_ph.left if title_ph is not None else MARGIN_X
-        top = (title_ph.top + title_ph.height) if title_ph is not None else Inches(1.55)
-        bar = slide.shapes.add_shape(
-            MSO_AUTO_SHAPE_TYPE.RECTANGLE,
-            left,
-            min(top, CONTENT_TOP - Inches(0.12)),
-            Inches(1.1),
-            Inches(0.06),
-        )
+    def _add_accent_bar(self, prs: Any, slide: Any, layout_name: str) -> None:
+        width = Inches(1.1)
+        left = int((prs.slide_width - width) / 2) if layout_name == "title_slide" else MARGIN_X + _TEXT_INSET
+        top = COVER_BAR_TOP if layout_name in _COVER_LAYOUTS else ACCENT_BAR_TOP
+        bar = slide.shapes.add_shape(MSO_AUTO_SHAPE_TYPE.RECTANGLE, left, top, width, Inches(0.06))
         bar.name = "Accent Bar"
+        _remove_effects(bar)
         bar.fill.solid()
-        bar.fill.fore_color.rgb = _rgb(self.colors.accent1)
+        self._paint(bar.fill.fore_color, "accent1")
         bar.line.fill.background()
+        _mark_decorative(bar)
 
-    def _add_slide_number(self, prs: Any, slide: Any, number: int, total: int) -> None:
-        width = Inches(1.2)
-        tb = slide.shapes.add_textbox(
-            prs.slide_width - MARGIN_X - width, prs.slide_height - Inches(0.45), width, Inches(0.3)
+    def _add_slide_number(self, slide: Any, number: int) -> None:
+        """Copy the layout's slide-number placeholder, so PowerPoint keeps the number up to date."""
+        source = next(
+            (
+                ph
+                for ph in slide.slide_layout.placeholders
+                if ph.placeholder_format.type == PP_PLACEHOLDER.SLIDE_NUMBER
+            ),
+            None,
         )
-        tb.name = "Slide Number"
-        p = tb.text_frame.paragraphs[0]
-        p.alignment = PP_PARAGRAPH_ALIGNMENT.RIGHT
-        run = p.add_run()
-        run.text = f"{number} / {total}"
-        self._style_run(run, FontSpec(name=self.fonts.body.name, size=10), self.colors.text_light)
+        if source is None:
+            return
+        element = copy.deepcopy(source._element)
+        for paragraph in element.txBody.findall(qn("a:p")):
+            element.txBody.remove(paragraph)
+        element.txBody.append(
+            parse_xml(
+                f'<a:p {nsdecls("a")}><a:fld id="{{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}}" type="slidenum">'
+                f"<a:rPr/><a:t>{number}</a:t></a:fld></a:p>"
+            )
+        )
+        element.xpath(".//p:cNvPr")[0].set("id", str(max(s.shape_id for s in slide.shapes) + 1))
+        slide.shapes._spTree.append(element)
 
     def _remove_unused_placeholders(self, slide: Any, used: set[int]) -> None:
         for ph in list(slide.placeholders):
-            if ph.placeholder_format.idx in used:
-                continue
-            if ph.has_text_frame and ph.text_frame.text.strip():
-                continue
-            ph._element.getparent().remove(ph._element)
+            if ph.placeholder_format.idx not in used:
+                ph._element.getparent().remove(ph._element)
 
     # -------------------------------------------------------------------------------------- text --
-    def _style_run(self, run: Any, font: FontSpec, color: str, *, size: float | None = None) -> None:
-        run.font.name = font.name
-        run.font.size = Pt(size or font.size)
-        run.font.bold = font.bold
-        run.font.italic = font.italic
-        run.font.color.rgb = _rgb(color)
+    def _paint(self, color: Any, role: str) -> None:
+        """Set a python-pptx color to a template role, as a theme color where one exists."""
+        if role in THEME_COLORS:
+            color.theme_color = THEME_COLORS[role]
+        else:
+            color.rgb = RGBColor.from_string(getattr(self.colors, role).lstrip("#").upper())
 
-    def _fill_title(self, shape: Any, text: str, size: float, *, center: bool) -> None:
+    def _style(self, font: Any, spec: _Font) -> None:
+        font.name = spec.name
+        font.size = Pt(spec.size)
+        font.bold = spec.bold
+        font.italic = spec.italic
+        self._paint(font.color, spec.color)
+
+    def _write(self, paragraph: Any, text: str, spec: _Font) -> None:
+        for i, line in enumerate(text.split("\n")):
+            if i:
+                paragraph.add_line_break()
+            run = paragraph.add_run()
+            run.text = line
+            self._style(run.font, spec)
+            if self._language:
+                run._r.get_or_add_rPr().set("lang", self._language)
+
+    def _body_font(self, size: float, **overrides: Any) -> _Font:
+        body = self.fonts.body
+        return _Font(
+            **{"name": BODY_FONT, "size": size, "bold": body.bold, "italic": body.italic, **overrides}
+        )
+
+    def _fill_title(self, shape: Any, text: str, *, extra_size: float) -> None:
+        heading = self.fonts.heading
         tf = shape.text_frame
         tf.word_wrap = True
         tf.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
-        tf.text = ""
-        p = tf.paragraphs[0]
-        if center:
-            p.alignment = PP_PARAGRAPH_ALIGNMENT.CENTER
-        run = p.add_run()
-        run.text = text
-        fitted = fit_font_size([(text, 0)], shape.width, shape.height, size, min_pt=20, line_spacing=1.1)
-        self._style_run(run, self.fonts.heading, self.colors.title or self.colors.text, size=fitted)
+        # Headings are bold and therefore wider than the estimate for regular text.
+        width = int(shape.width * (0.92 if heading.bold else 1.0))
+        size = fit_font_size(
+            [(text, 0)], width, shape.height, heading.size + extra_size, min_pt=18, line_spacing=1.1
+        )
+        spec = _Font(HEADING_FONT, size, "title", heading.bold, heading.italic)
+        self._write(tf.paragraphs[0], text, spec)
 
-    def _fill_plain(self, shape: Any, text: str) -> None:
+    def _fill_subtitle(self, shape: Any, text: str, size: float) -> None:
         tf = shape.text_frame
         tf.word_wrap = True
         tf.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
         lines = [line for line in text.splitlines() if line.strip()] or [text]
-        size = fit_font_size(
-            [(line, 0) for line in lines], shape.width, shape.height, self.fonts.body.size + 2, min_pt=12
-        )
-        tf.text = ""
+        size = fit_font_size([(line, 0) for line in lines], shape.width, shape.height, size, min_pt=12)
         for i, line in enumerate(lines):
             p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
             _set_bullet(p, None)
-            run = p.add_run()
-            run.text = line
-            self._style_run(run, self.fonts.body, self.colors.text_light, size=size)
+            self._write(p, line, self._body_font(size, color="text_light"))
 
     def _fill_text(self, tf: Any, element: TextElement, box: Box, in_placeholder: bool) -> None:
         tf.word_wrap = True
         tf.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
         if not in_placeholder:
             tf.vertical_anchor = MSO_VERTICAL_ANCHOR.TOP
-            for side in ("left", "right", "top", "bottom"):
-                setattr(tf, f"margin_{side}", Inches(0.08))
-        tf.text = ""
 
         bullets = [b for b in element.bullet_points if b.strip()]
         lines = ([(element.title, 0)] if element.title else []) + [(b, element.level + 1) for b in bullets]
-        base = self.fonts.body.size
-        size = fit_font_size(lines, box.width, box.height, base, min_pt=11)
+        size = fit_font_size(lines, box.width, box.height, self.fonts.body.size, min_pt=11)
         paragraphs = iter([tf.paragraphs[0]])
 
         def next_paragraph() -> Any:
@@ -325,32 +360,21 @@ class PPTXGenerator:
             p = next_paragraph()
             _set_bullet(p, None)
             p.space_after = Pt(6)
-            run = p.add_run()
-            run.text = element.title
-            heading = FontSpec(name=self.fonts.body.name, size=size + 2, bold=True)
-            self._style_run(run, heading, self.colors.title or self.colors.text)
+            self._write(p, element.title, self._body_font(size + 2, color="title", bold=True))
 
         for text in bullets:
             p = next_paragraph()
             p.level = min(element.level, 4)
             p.space_before = Pt(4)
-            if not in_placeholder:
-                _set_bullet(p, self.colors.accent1, level=p.level, size_pt=size)
-            run = p.add_run()
-            run.text = text
-            self._style_run(run, self.fonts.body, self.colors.text, size=max(10, size - 2 * p.level))
+            _set_bullet(p, "accent1", level=p.level, size_pt=size)
+            self._write(p, text, self._body_font(max(10, size - 2 * p.level)))
 
     # ------------------------------------------------------------------------------- free form --
-    def _content_area(self, prs: Any, cover: bool) -> Box:
-        top = Inches(4.6) if cover else CONTENT_TOP
-        return Box(MARGIN_X, top, prs.slide_width - 2 * MARGIN_X, prs.slide_height - top - MARGIN_BOTTOM)
-
     def _render_free_form(
-        self, prs: Any, slide: Any, elements: list[Any], number: int, *, cover: bool
-    ) -> None:
-        area = self._content_area(prs, cover)
-        auto = [e for e in elements if e.position is None]
-        boxes = iter(grid_boxes(area, auto))
+        self, slide: Any, elements: list[AnyElement], number: int, area: Box
+    ) -> list[TableElement]:
+        overflow: list[TableElement] = []
+        boxes = iter(grid_boxes(area, [e for e in elements if e.position is None]))
         for element in elements:
             box = Box.from_position(element.position) if element.position else next(boxes)
             try:
@@ -358,82 +382,84 @@ class PPTXGenerator:
                     shape = slide.shapes.add_textbox(box.left, box.top, box.width, box.height)
                     self._fill_text(shape.text_frame, element, box, in_placeholder=False)
                 elif isinstance(element, TableElement):
-                    self._add_table(slide, element, box, number)
+                    rest = self._add_table(slide, element, box, number)
+                    if rest is not None:
+                        overflow.append(rest)
                 elif isinstance(element, ChartElement):
                     self._add_chart(slide, element, box, number)
-                elif isinstance(element, ImagePlaceholderElement):
-                    self._add_image_placeholder(slide, element, box)
+                elif isinstance(element, ImageElement):
+                    self._add_image(slide, element, box, number)
+                else:
+                    self._add_image_placeholder(slide, element.description, box)
             except Exception as exc:
                 logger.exception("Element rendering failed on slide %d", number)
                 self._warn(number, f"{element.element_type} element skipped ({exc})")
+        return overflow
 
     def _add_caption(self, slide: Any, text: str, box: Box) -> Box:
-        height = Inches(0.45)
+        height = Inches(0.42)
         tb = slide.shapes.add_textbox(box.left, box.top, box.width, height)
         tb.text_frame.word_wrap = True
-        run = tb.text_frame.paragraphs[0].add_run()
-        run.text = text
-        self._style_run(
-            run, FontSpec(name=self.fonts.body.name, size=self.fonts.body.size, bold=True), self.colors.text
-        )
+        size = fit_font_size([(text, 0)], box.width, height, self.fonts.body.size, min_pt=11)
+        self._write(tb.text_frame.paragraphs[0], text, self._body_font(size, bold=True))
         return box.shrink_top(height + Inches(0.05))
 
     # ------------------------------------------------------------------------------------ tables --
-    def _add_table(self, slide: Any, element: TableElement, box: Box, number: int) -> None:
+    def _add_table(self, slide: Any, element: TableElement, box: Box, number: int) -> TableElement | None:
+        """Render as many rows as fit; returns the remaining rows as a new table."""
         if element.title:
             box = self._add_caption(slide, element.title, box)
+        if element.position is None:  # line up with text, which has an inner margin
+            box = Box(box.left + _TEXT_INSET, box.top, box.width - 2 * _TEXT_INSET, box.height)
         n_cols = len(element.headers)
-        rows = [list(r[:n_cols]) + [None] * (n_cols - len(r)) for r in element.rows]
         if any(len(r) > n_cols for r in element.rows):
-            self._warn(number, "table rows longer than the header were truncated")
-        max_rows = 14
-        if len(rows) > max_rows:
-            self._warn(number, f"table truncated to {max_rows} of {len(rows)} rows")
-            rows = rows[:max_rows]
+            self._warn(number, "table rows had more cells than the header; extra cells dropped")
+        values = [list(r[:n_cols]) + [None] * (n_cols - len(r)) for r in element.rows]
+        rows = [[_format_cell(v) for v in row] for row in values]
+        base = min(self.fonts.body.size - 2, 16)
+        plan = layout_table(element.headers, rows, box.width, box.height, base)
+        rows = rows[: plan.rows_that_fit]
 
-        n_rows = len(rows) + 1
-        row_height = min(int(box.height / n_rows), Inches(0.55))
-        shape = slide.shapes.add_table(n_rows, n_cols, box.left, box.top, box.width, row_height * n_rows)
+        height = sum(plan.row_heights)
+        shape = slide.shapes.add_table(len(rows) + 1, n_cols, box.left, box.top, box.width, height)
+        shape.name = "Table"
+        _set_alt_text(shape, element.title or "Table: " + ", ".join(element.headers))
         table = shape.table
         table.first_row = True
         table.horz_banding = False
-        col_width = int(box.width / n_cols)
-        for col in table.columns:
-            col.width = col_width
-        for row in table.rows:
-            row.height = row_height
+        for column, width in zip(table.columns, plan.column_widths, strict=True):
+            column.width = width
+        for table_row, row_height in zip(table.rows, plan.row_heights, strict=True):
+            table_row.height = row_height
 
-        size = max(10.0, min(self.fonts.body.size - 2, 16 - max(0, n_rows - 6) * 0.6))
-        body_font = FontSpec(name=self.fonts.body.name, size=size)
-        header_font = FontSpec(name=self.fonts.body.name, size=size, bold=True)
-
+        # A column counts as numeric (right-aligned) when every filled cell looks like a number.
+        right = [
+            any(row[c] for row in rows) and all(not row[c] or _NUMERIC_CELL.fullmatch(row[c]) for row in rows)
+            for c in range(n_cols)
+        ]
+        header_font = self._body_font(plan.font_size, color="on_accent", bold=True, italic=False)
+        body_font = self._body_font(plan.font_size)
         for c, header in enumerate(element.headers):
-            self._style_cell(
-                table.cell(0, c), header, header_font, self.colors.on_accent, self.colors.accent1
-            )
+            self._fill_cell(table.cell(0, c), header, header_font, "accent1", right=bool(right[c]))
         for r, row in enumerate(rows, start=1):
-            fill = self.colors.surface if r % 2 else self.colors.surface_alt
-            for c, value in enumerate(row):
-                numeric = isinstance(value, int | float) and not isinstance(value, bool)
-                self._style_cell(
-                    table.cell(r, c), _format_cell(value), body_font, self.colors.text, fill, right=numeric
-                )
+            fill = "surface" if r % 2 else "surface_alt"
+            for c, text in enumerate(row):
+                self._fill_cell(table.cell(r, c), text, body_font, fill, right=bool(right[c]))
 
-    def _style_cell(
-        self, cell: Any, text: str, font: FontSpec, color: str, fill: str, *, right: bool = False
-    ) -> None:
+        if plan.rows_that_fit >= len(values):
+            return None
+        self._warn(number, f"table continues on the next slide ({plan.rows_that_fit} of {len(values)} rows)")
+        return element.model_copy(update={"rows": values[plan.rows_that_fit :], "position": None})
+
+    def _fill_cell(self, cell: Any, text: str, font: _Font, fill: str, *, right: bool) -> None:
         cell.fill.solid()
-        cell.fill.fore_color.rgb = _rgb(fill)
+        self._paint(cell.fill.fore_color, fill)
         cell.vertical_anchor = MSO_VERTICAL_ANCHOR.MIDDLE
         cell.margin_left = cell.margin_right = Inches(0.08)
-        tf = cell.text_frame
-        tf.word_wrap = True
-        tf.text = ""
-        p = tf.paragraphs[0]
+        cell.text_frame.word_wrap = True
+        p = cell.text_frame.paragraphs[0]
         p.alignment = PP_PARAGRAPH_ALIGNMENT.RIGHT if right else PP_PARAGRAPH_ALIGNMENT.LEFT
-        run = p.add_run()
-        run.text = text
-        self._style_run(run, font, color)
+        self._write(p, text, font)
 
     # ------------------------------------------------------------------------------------ charts --
     def _add_chart(self, slide: Any, element: ChartElement, box: Box, number: int) -> None:
@@ -449,86 +475,127 @@ class PPTXGenerator:
             if len(s.values) != n:
                 self._warn(number, f"series '{s.name}' had {len(s.values)} values for {n} categories")
             padded.append((s.name, (list(s.values) + [None] * n)[:n]))
-        all_values = [v for _, values in padded for v in values if v is not None]
-        integral = all(float(v).is_integer() for v in all_values)
+        numbers = [v for _, values in padded for v in values if v is not None]
+        if not numbers:
+            self._warn(number, "chart has no numeric values")
+        integral = all(v.is_integer() for v in numbers)
         data = CategoryChartData(number_format="#,##0" if integral else "#,##0.0#")
         data.categories = element.categories
         for name, values in padded:
             data.add_series(name, values)
 
         graphic = slide.shapes.add_chart(CHART_TYPES[kind], box.left, box.top, box.width, box.height, data)
+        graphic.name = "Chart"
+        names = ", ".join(s.name for s in series)
+        _set_alt_text(graphic, f"{element.title or names} ({kind.replace('_', ' ')} chart: {names})")
         chart = graphic.chart
-        chart.font.name = self.fonts.body.name
-        chart.font.size = Pt(12)
-        chart.font.color.rgb = _rgb(self.colors.text)
+        self._style(chart.font, _Font(BODY_FONT, 12))
 
+        chart.has_title = bool(element.title)
         if element.title:
-            chart.has_title = True
-            tf = chart.chart_title.text_frame
-            tf.text = element.title
-            run = tf.paragraphs[0].runs[0]
-            self._style_run(run, FontSpec(name=self.fonts.body.name, size=16, bold=True), self.colors.text)
-        else:
-            chart.has_title = False
+            title = chart.chart_title.text_frame
+            title.text = element.title
+            self._style(title.paragraphs[0].runs[0].font, _Font(BODY_FONT, 16, bold=True))
 
         chart.has_legend = is_pie or len(series) > 1
         if chart.has_legend:
             chart.legend.position = XL_LEGEND_POSITION.BOTTOM
             chart.legend.include_in_layout = False
 
-        palette = self.colors.series_palette()
         plot = chart.plots[0]
         if is_pie:
-            for i, point in enumerate(plot.series[0].points):
-                point.format.fill.solid()
-                point.format.fill.fore_color.rgb = _rgb(palette[i % len(palette)])
-            plot.has_data_labels = True
-            labels = plot.data_labels
-            labels.show_percentage = True
-            labels.show_value = False
-            labels.number_format = "0%"
-            labels.number_format_is_linked = False
-            labels.font.size = Pt(12)
-            labels.font.color.rgb = _rgb(self.colors.text)
-            if kind == "pie":  # outside labels stay readable regardless of slice color
+            self._style_pie(plot, kind)
+            return
+        for i, s in enumerate(plot.series):
+            if kind == "line":
+                self._paint_series(s.format.line.color, i)
+                s.format.line.width = Pt(2.5)
+                s.marker.format.fill.solid()
+                self._paint_series(s.marker.format.fill.fore_color, i)
+                self._paint_series(s.marker.format.line.color, i)
+                s.smooth = False
+            else:
+                s.format.fill.solid()
+                self._paint_series(s.format.fill.fore_color, i)
+                s.invert_if_negative = False  # otherwise negative bars are drawn white
+        if kind in {"bar", "column"}:
+            plot.gap_width = 80
+            if len(series) <= 2 and n <= 8:
+                plot.has_data_labels = True
+                labels = plot.data_labels
+                labels.font.size = Pt(10)
+                labels.number_format = data.number_format
+                labels.number_format_is_linked = False
                 labels.position = XL_DATA_LABEL_POSITION.OUTSIDE_END
-        else:
-            for i, s in enumerate(plot.series):
-                color = _rgb(palette[i % len(palette)])
-                if kind == "line":
-                    s.format.line.color.rgb = color
-                    s.format.line.width = Pt(2.5)
-                    s.smooth = False
-                else:
-                    s.format.fill.solid()
-                    s.format.fill.fore_color.rgb = color
-            if kind in {"bar", "column"}:
-                plot.gap_width = 80
-                if len(series) <= 2 and n <= 8:
-                    plot.has_data_labels = True
-                    plot.data_labels.font.size = Pt(10)
-                    plot.data_labels.number_format = data.number_format
-                    plot.data_labels.number_format_is_linked = False
-                    plot.data_labels.position = XL_DATA_LABEL_POSITION.OUTSIDE_END
-            if kind in {"bar", "stacked_bar"}:
-                chart.category_axis.reverse_order = True  # first category on top, as people read
-            value_axis = chart.value_axis
-            value_axis.has_major_gridlines = True
-            value_axis.major_gridlines.format.line.color.rgb = _rgb(self.colors.surface_alt)
-            value_axis.format.line.fill.background()
-            value_axis.tick_labels.font.color.rgb = _rgb(self.colors.text_light)
-            chart.category_axis.tick_labels.font.color.rgb = _rgb(self.colors.text)
+        if kind in {"bar", "stacked_bar"}:
+            chart.category_axis.reverse_order = True  # first category on top, as people read
+        value_axis = chart.value_axis
+        if kind != "line" and numbers and min(numbers) >= 0:
+            value_axis.minimum_scale = 0  # bars and areas must start at zero to be proportional
+        value_axis.has_major_gridlines = True
+        self._paint(value_axis.major_gridlines.format.line.color, "surface_alt")
+        value_axis.format.line.fill.background()
+        self._paint(value_axis.tick_labels.font.color, "text_light")
+        self._paint(chart.category_axis.tick_labels.font.color, "text")
+
+    def _style_pie(self, plot: Any, kind: str) -> None:
+        for i in range(len(list(plot.categories))):
+            point = plot.series[0].points[i]
+            point.format.fill.solid()
+            self._paint_series(point.format.fill.fore_color, i)
+            self._paint(point.format.line.color, "background")
+        plot.has_data_labels = True
+        labels = plot.data_labels
+        labels.show_percentage = True
+        labels.show_value = False
+        labels.number_format = "0%"
+        labels.number_format_is_linked = False
+        labels.font.size = Pt(12)
+        self._paint(labels.font.color, "text")
+        if kind == "pie":  # outside labels stay readable regardless of slice color
+            labels.position = XL_DATA_LABEL_POSITION.OUTSIDE_END
+
+    def _paint_series(self, color: Any, index: int) -> None:
+        if index < 6:
+            self._paint(color, f"accent{index + 1}")
+            return
+        palette = self.colors.series_palette()
+        color.rgb = RGBColor.from_string(palette[index % len(palette)].lstrip("#"))
 
     # ------------------------------------------------------------------------------------ images --
-    def _add_image_placeholder(self, slide: Any, element: ImagePlaceholderElement, box: Box) -> None:
+    def _add_image(self, slide: Any, element: ImageElement, box: Box, number: int) -> None:
+        try:
+            image = self.images.load(element.source)
+        except ImageError as exc:
+            self._warn(number, f"{exc}; a placeholder was used")
+            self._add_image_placeholder(slide, element.alt_text or element.source, box)
+            return
+        caption_height = Inches(0.4) if element.caption else 0
+        available = box.height - caption_height
+        scale = min(box.width / image.width, available / image.height)
+        width, height = int(image.width * scale), int(image.height * scale)
+        left, top = box.left + (box.width - width) // 2, box.top + (available - height) // 2
+        picture = slide.shapes.add_picture(image.data, left, top, width, height)
+        picture.name = "Image"
+        _set_alt_text(picture, element.alt_text or element.caption or Path(element.source).stem)
+        if element.caption:
+            tb = slide.shapes.add_textbox(box.left, top + height, box.width, caption_height)
+            tb.text_frame.word_wrap = True
+            p = tb.text_frame.paragraphs[0]
+            p.alignment = PP_PARAGRAPH_ALIGNMENT.CENTER
+            size = fit_font_size([(element.caption, 0)], box.width, caption_height, 13, min_pt=10)
+            self._write(p, element.caption, self._body_font(size, color="text_light"))
+
+    def _add_image_placeholder(self, slide: Any, description: str, box: Box) -> None:
         shape = slide.shapes.add_shape(
             MSO_AUTO_SHAPE_TYPE.ROUNDED_RECTANGLE, box.left, box.top, box.width, box.height
         )
         shape.name = "Image Placeholder"
+        _remove_effects(shape)
         shape.adjustments[0] = 0.04
         shape.fill.solid()
-        shape.fill.fore_color.rgb = _rgb(self.colors.surface_alt)
-        shape.line.color.rgb = _rgb(self.colors.accent2)
+        self._paint(shape.fill.fore_color, "surface_alt")
+        self._paint(shape.line.color, "accent2")
         shape.line.dash_style = MSO_LINE_DASH_STYLE.DASH
         shape.line.width = Pt(1.25)
         tf = shape.text_frame
@@ -536,66 +603,36 @@ class PPTXGenerator:
         tf.vertical_anchor = MSO_VERTICAL_ANCHOR.MIDDLE
         p = tf.paragraphs[0]
         p.alignment = PP_PARAGRAPH_ALIGNMENT.CENTER
-        run = p.add_run()
-        run.text = f"Image: {element.description}"
-        self._style_run(
-            run, FontSpec(name=self.fonts.body.name, size=14, italic=True), self.colors.text_light
-        )
+        self._write(p, f"Image: {description}", self._body_font(14, color="text_light", italic=True))
 
 
 # --------------------------------------------------------------------------------------- helpers ----
 
 
-def grid_boxes(area: Box, elements: list[Any]) -> list[Box]:
-    """Split *area* into boxes for *elements* (1 = full, 2 = columns, more = 2-column grid)."""
-    n = len(elements)
-    if n == 0:
-        return []
-    if n == 1:
-        return [area]
-    if n == 2:
-        first_text = isinstance(elements[0], TextElement) and not isinstance(elements[1], TextElement)
-        second_text = isinstance(elements[1], TextElement) and not isinstance(elements[0], TextElement)
-        ratio = 0.42 if first_text else 0.58 if second_text else 0.5
-        left_w = int((area.width - GUTTER) * ratio)
-        right_w = area.width - GUTTER - left_w
-        return [
-            Box(area.left, area.top, left_w, area.height),
-            Box(area.left + left_w + GUTTER, area.top, right_w, area.height),
-        ]
-    cols = 2
-    rows = math.ceil(n / cols)
-    w = int((area.width - GUTTER) / cols)
-    h = int((area.height - GUTTER * (rows - 1)) / rows)
-    return [
-        Box(area.left + (i % cols) * (w + GUTTER), area.top + (i // cols) * (h + GUTTER), w, h)
-        for i in range(n)
-    ]
+def _continuation(slide: SlideOutline, tables: list[TableElement], part: int) -> SlideOutline:
+    return SlideOutline(title=f"{slide.title} ({part})", content_elements=tables)
 
 
-def fit_font_size(
-    lines: list[tuple[str, int]],
-    width: int,
-    height: int,
-    base_pt: float,
-    *,
-    min_pt: float = 10,
-    line_spacing: float = 1.25,
-) -> float:
-    """Estimate the largest font size (<= *base_pt*) at which *lines* fit into a width x height box."""
-    width_pt, height_pt = Emu(width).pt, Emu(height).pt
-    size = base_pt
-    while size > min_pt:
-        needed = 0.0
-        for text, level in lines:
-            usable = max(width_pt - 18 - level * 22, 40)
-            chars_per_line = max(usable / (size * 0.5), 6)
-            wrapped = max(1, math.ceil(len(text) / chars_per_line))
-            needed += wrapped * size * line_spacing + 4
-        if needed <= height_pt * 0.9:
-            break
-        size -= 1
-    return max(size, min_pt)
+def _set_alt_text(shape: Any, text: str) -> None:
+    shape._element.xpath(".//p:cNvPr")[0].set("descr", text[:500])
+
+
+def _remove_effects(shape: Any) -> None:
+    """No shadow: neither from the shape's own properties nor from the theme style it refers to."""
+    shape.shadow.inherit = False
+    for reference in shape._element.iter(qn("a:effectRef")):
+        reference.set("idx", "0")
+
+
+def _mark_decorative(shape: Any) -> None:
+    """Tell screen readers to skip *shape* (Office 2019+ extension)."""
+    shape._element.xpath(".//p:cNvPr")[0].append(
+        parse_xml(
+            f'<a:extLst {nsdecls("a")}><a:ext uri="{{C183D7F6-B498-43B3-948B-1728B52AA6E4}}">'
+            '<adec:decorative xmlns:adec="http://schemas.microsoft.com/office/drawing/2017/decorative" '
+            'val="1"/></a:ext></a:extLst>'
+        )
+    )
 
 
 def _format_cell(value: Any) -> str:
@@ -609,7 +646,7 @@ def _format_cell(value: Any) -> str:
 
 
 def _set_bullet(paragraph: Any, color: str | None, *, level: int = 0, size_pt: float = 18) -> None:
-    """Give *paragraph* a bullet glyph (or explicitly none when *color* is ``None``)."""
+    """Give *paragraph* a bullet glyph in a theme color (or explicitly none when *color* is ``None``)."""
     pPr = paragraph._p.get_or_add_pPr()
     for tag in ("a:buClr", "a:buSzPct", "a:buFont", "a:buNone", "a:buChar", "a:buAutoNum"):
         for el in pPr.findall(qn(tag)):
@@ -624,7 +661,7 @@ def _set_bullet(paragraph: Any, color: str | None, *, level: int = 0, size_pt: f
     pPr.set("marL", str(indent + level * int(Inches(0.3))))
     pPr.set("indent", str(-indent))
     bu_clr = etree.Element(qn("a:buClr"))
-    etree.SubElement(bu_clr, qn("a:srgbClr"), val=color.lstrip("#").upper())
+    etree.SubElement(bu_clr, qn("a:schemeClr"), val=color)
     bu_font = etree.Element(qn("a:buFont"), typeface="Arial")
     bu_char = etree.Element(qn("a:buChar"), char="•" if level == 0 else "–")
     for offset, el in enumerate((bu_clr, bu_font, bu_char)):

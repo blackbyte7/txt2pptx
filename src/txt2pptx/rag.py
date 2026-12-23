@@ -1,4 +1,4 @@
-"""Retrieval over reference documentation (optional, OpenAI embeddings).
+"""Retrieval over the python-pptx documentation for code-generation mode (optional, OpenAI embeddings).
 
 The index is a ``langchain_core`` :class:`InMemoryVectorStore` persisted as JSON (no pickle), cached under a
 key derived from the document contents, chunking parameters and embedding model, so changed docs or models
@@ -17,6 +17,7 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.retrievers import BaseRetriever
 from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pydantic import SecretStr
 
 logger = logging.getLogger(__name__)
 
@@ -79,4 +80,4 @@ class DocumentationIndex:
 def openai_embeddings(api_key: str, model: str) -> Embeddings:
     from langchain_openai import OpenAIEmbeddings
 
-    return OpenAIEmbeddings(api_key=api_key, model=model)
+    return OpenAIEmbeddings(openai_api_key=SecretStr(api_key), model=model)

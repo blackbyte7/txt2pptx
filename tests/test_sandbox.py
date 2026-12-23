@@ -105,10 +105,88 @@ def test_execute_timeout(tmp_path):
         "from pptx import api\napi.os.popen('whoami')",
         "from pptx.parts import image\nimage.io.FileIO('x', 'w')",
         "import collections\nx = collections.abc.Callable.__mro__",
+        # modules imported by allowed modules, reached without the obvious attribute names
+        "import enum\nenum.bltns.eval('1')",
+        "from enum import bltns as b\nb.exec('x = 1')",
+        "from typing import sys as s\ns.exit()",
+        "from pptx.api import os as o\no.getcwd()",
+        "from pptx.chart.xlsx import Workbook",
+        "from math import *",
+        # module objects must not be passed around, or their attributes could not be checked
+        "import enum\nm = enum",
+        "import enum\ndef f(m=enum): ...",
+        "import pptx.util\nx = [pptx.util]",
+        "class A:\n    import enum\nA.enum",
+        "import enum as e, math as e",
+        # evaluation of strings, e.g. through annotations
+        "import typing\ndef f(x: '1 + 1'): ...\ntyping.get_type_hints(f)",
+        "from typing import get_type_hints",
+        "from typing import ForwardRef",
+        "from collections import namedtuple",
+        # attribute access and name binding through other syntax
+        "match 'a':\n    case str(__class__=c): ...",
+        "from typing import Any as __builtins__",
+        "x = '\0'",
     ],
 )
 def test_validate_blocks_module_attribute_escapes(code):
     assert validate_code(code), code
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import pptx\nfrom pptx.util import Inches\nprs = pptx.Presentation()\npptx.util.Pt(3)",
+        "import pptx.util as u\nu.Inches(1)",
+        "from pptx.chart.data import CategoryChartData, XyChartData, BubbleChartData",
+        "from pptx.enum.text import PP_ALIGN, MSO_ANCHOR, MSO_AUTO_SIZE, MSO_VERTICAL_ANCHOR",
+        "from pptx.enum.shapes import MSO_SHAPE, MSO_CONNECTOR, MSO_AUTO_SHAPE_TYPE",
+        "from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION, XL_LABEL_POSITION",
+        "from pptx.enum.dml import MSO_THEME_COLOR\nfrom pptx.dml.color import RGBColor",
+        "import datetime as dt\ndt.datetime.now().strftime('%Y')\ndt.date.today()",
+        "import math\nmath.pi * math.sqrt(2)",
+        "from collections import Counter, OrderedDict, defaultdict\nfrom collections.abc import Iterable",
+        "from typing import Any, Dict, List, Optional\nfrom enum import Enum\nimport json\njson.dumps({})",
+        "def f():\n    from pptx.util import Pt\n    return Pt(1)",
+    ],
+)
+def test_validate_accepts_common_imports(code):
+    assert validate_code(code) == []
+
+
+# These rebind what an earlier guard looked up at call time. Generated code gets here only if it has already
+# defeated the static checks.
+_TAMPERING = """
+import typing
+from pptx import Presentation
+prs = Presentation()
+main = typing.sys.modules["__main__"]
+for name in list(vars(main)):
+    if callable(vars(main)[name]) and name not in ("print",):
+        setattr(main, name, lambda *a, **k: None)
+builtins = typing.sys.modules["builtins"]
+builtins.isinstance = lambda *a: False
+builtins.any = lambda *a: True
+os = typing.sys.modules["os"]
+os._exit = lambda *a: None
+open({outside!r}, "w").write("x")
+"""
+
+
+def test_runtime_guard_cannot_be_replaced(tmp_path):
+    outside = tmp_path / "escaped"
+    with pytest.raises(UnsafeCodeError, match="blocked by sandbox: open"):
+        _run_guarded(_TAMPERING.format(outside=str(outside)), tmp_path / "out.pptx", timeout=60)
+    assert not outside.exists()
+
+
+def test_string_annotations_are_not_evaluated(tmp_path):
+    outside = tmp_path / "escaped"
+    payload = f"open({str(outside)!r}, 'w').write('x')"
+    code = f"import typing\ndef f(x: {payload!r}): ...\ntyping.get_type_hints(f)"
+    with pytest.raises(UnsafeCodeError, match="blocked by sandbox: compile"):
+        _run_guarded(code, tmp_path / "out.pptx", timeout=60)
+    assert not outside.exists()
 
 
 # --------------------------------------------- runtime guard (static validation deliberately skipped) --
@@ -135,6 +213,10 @@ _PRELUDE = (
         ("ctypes", "__import__('ctypes')"),
         ("env change", "os.putenv('X', '1')"),
         ("remove hook via frames", "typing.sys._getframe()"),
+        ("remove hook via gc", "import gc\ngc.get_objects()"),
+        ("lazy import", "import wave"),
+        ("eval", "eval('1 + 1')"),
+        ("exit code", "import atexit\natexit.register(print)\nopen({secret!r})"),
     ],
 )
 def test_runtime_guard_blocks_escapes(tmp_path, name, payload):

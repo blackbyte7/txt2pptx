@@ -1,0 +1,60 @@
+{
+  "metadata": { "title": "Quarterly business review", "author": "Example Ltd.", "language": "en" },
+  "slides": [
+    {
+      "slide_type": "title",
+      "title": "Quarterly business review",
+      "subtitle": "Sales and operations, Q4 2026",
+      "speaker_notes": "Welcome everyone. The decisions we need are on the last slide."
+    },
+    {
+      "title": "Bookings grew in every month",
+      "subtitle": "In thousand EUR",
+      "content_elements": [
+        {
+          "element_type": "text",
+          "title": "Highlights",
+          "bullet_points": ["Revenue up 18% year on year", "Churn down to 2.1%", "Two new enterprise customers"]
+        },
+        {
+          "element_type": "chart",
+          "chart_type": "column",
+          "title": "Bookings",
+          "categories": ["Oct", "Nov", "Dec"],
+          "series": [
+            { "name": "2025", "values": [98, 104, 121] },
+            { "name": "2026", "values": [120, 135, 142] }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Risks and mitigations",
+      "content_elements": [
+        {
+          "element_type": "table",
+          "headers": ["Risk", "Owner", "Mitigation", "Due"],
+          "rows": [
+            ["Supplier concentration in one region", "Procurement", "Qualify two additional suppliers", "Q1 2027"],
+            ["Currency exposure", "Finance", "Hedge 60% of the forecast with rolling forwards", "Q1 2027"],
+            ["Legacy platform outages", "SRE", "Migrate the remaining workloads", "Q2 2027"]
+          ]
+        }
+      ]
+    },
+    {
+      "title": "日本語のスライド",
+      "content_elements": [
+        { "element_type": "text", "bullet_points": ["売上は前年比18%増加しました", "解約率は2.1%に低下しました"] },
+        { "element_type": "image_placeholder", "description": "customer event in Tokyo" }
+      ]
+    },
+    {
+      "slide_type": "closing",
+      "title": "Decisions needed",
+      "content_elements": [
+        { "element_type": "text", "bullet_points": ["Approve two hires", "Confirm the partner launch date"] }
+      ]
+    }
+  ]
+}

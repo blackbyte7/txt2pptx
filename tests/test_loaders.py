@@ -1,3 +1,5 @@
+import codecs
+
 import docx
 import pytest
 from pptx import Presentation
@@ -120,3 +122,62 @@ def test_pdf_page_cap(tmp_path, monkeypatch):
     pdf = write_text_pdf(tmp_path / "doc.pdf", ["Page text"])
     monkeypatch.setattr(loaders, "MAX_PDF_PAGES", 0)
     assert load_documents(pdf) == []
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-32", "utf-8-sig"])
+def test_text_with_byte_order_mark(tmp_path, encoding):
+    """Windows PowerShell writes UTF-16 for `command > file.txt`."""
+    bom = codecs.BOM_UTF16_LE if encoding == "utf-16-le" else b""
+    path = tmp_path / "notes.txt"
+    path.write_bytes(bom + "Zürich 日本".encode(encoding))
+    assert load_text(path) == "Zürich 日本"
+
+
+def test_csv(tmp_path):
+    path = tmp_path / "sales.csv"
+    path.write_text("Region,Units\nNorth,5", encoding="utf-8")
+    assert "North,5" in load_text(path)
+
+
+def test_html_table_cells_are_separated(tmp_path):
+    path = tmp_path / "t.html"
+    path.write_text("<table><tr><th>Region</th><th>Units</th></tr><tr><td>North</td><td>5</td></tr></table>")
+    assert load_text(path).splitlines() == ["Region | Units", "North | 5"]
+
+
+def test_docx_merged_cells_are_not_repeated(tmp_path):
+    document = docx.Document()
+    table = document.add_table(rows=1, cols=3)
+    table.cell(0, 0).merge(table.cell(0, 1)).text = "Total"
+    table.cell(0, 2).text = "7"
+    document.save(tmp_path / "m.docx")
+    assert "Total | 7" in load_text(tmp_path / "m.docx")
+    assert "Total | Total" not in load_text(tmp_path / "m.docx")
+
+
+def test_pptx_groups_charts_and_tables(service, sample_outline, tmp_path):
+    built = service.build(sample_outline).pptx_path
+    prs = Presentation(str(built))
+    group = prs.slides[1].shapes.add_group_shape()
+    group.shapes.add_textbox(0, 0, 100, 100).text_frame.text = "Inside a group"
+    path = tmp_path / "in.pptx"
+    prs.save(str(path))
+    text = load_text(path)
+    assert "Inside a group" in text
+    assert "Chart: Units sold" in text and "North | 1500 | 800" in text
+    assert "Region | Product A | Product B" in text
+    assert "\n2\n" not in text  # slide numbers are not content
+
+
+def test_encrypted_pdf_is_explained(tmp_path):
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter(clone_from=PdfReader(write_text_pdf(tmp_path / "a.pdf", ["Hello"])))
+    writer.encrypt("secret", algorithm="AES-256")
+    writer.write(tmp_path / "locked.pdf")
+    with pytest.raises(UnsupportedFileError, match="protected with a password"):
+        load_text(tmp_path / "locked.pdf")
+    writer = PdfWriter(clone_from=PdfReader(tmp_path / "a.pdf"))
+    writer.encrypt("", owner_password="owner", algorithm="AES-256")  # readable by everyone, printing locked
+    writer.write(tmp_path / "restricted.pdf")
+    assert "Hello" in load_text(tmp_path / "restricted.pdf")

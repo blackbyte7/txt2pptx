@@ -22,31 +22,33 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Office/Business :: Office Suites",
+    "Typing :: Typed",
 ]
 dependencies = [
-    "langchain-core>=1.9.2",
-    "langchain-openai>=1.8.8",
-    "langchain-anthropic>=1.9.0",
+    "langchain-core>=1.9.6",
+    "langchain-openai>=1.8.11",
+    "langchain-anthropic>=1.9.3",
     "langchain-text-splitters>=1.2.0",
     "python-pptx>=1.0.2",
     "python-docx>=1.2.0",
-    "pypdf>=7.3.0",
-    "pypdfium2>=5.15.2",
-    "pillow>=12.3.0",
+    "pypdf[crypto]>=7.4.2",
+    "pypdfium2>=5.16.0",
+    "pillow>=13.0.0",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "pywin32>=312; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
-ui = ["gradio>=6.33.0"]
-mcp = ["mcp>=2.3.0"]
+ui = ["gradio>=6.34.0"]
+mcp = ["mcp>=2.4.1"]
 all = ["txt2pptx[ui,mcp]"]
 
 [project.scripts]
 txt2pptx = "txt2pptx.cli:main"
-txt2pptx-mcp = "txt2pptx.mcp_server:main"
+txt2pptx-mcp = "txt2pptx.cli:mcp_main"
 
 [project.urls]
 Documentation = "https://github.com/blackbyte7/txt2pptx#readme"
@@ -54,18 +56,24 @@ Issues = "https://github.com/blackbyte7/txt2pptx/issues"
 
 [dependency-groups]
 dev = [
+    "mypy>=2.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
-    "ruff>=0.17.6",
+    "pytest-xdist>=3.8",
+    "ruff>=0.17.8",
 ]
+
+[tool.hatch.build.targets.sdist]
+exclude = [".claude", ".github"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/txt2pptx"]
 
 [tool.uv]
 default-groups = ["dev"]
-# Transitive security floors (pip-audit, 2026-12): filelock < 4.3 has local lock-tampering advisories.
-constraint-dependencies = ["filelock>=4.3.0"]
+# Transitive security floors (pip-audit, 2026-12): filelock < 4.3 has local lock-tampering advisories; older
+# langsmith releases pull in orjson, which has four unpatched CVEs (PYSEC-2026-4403..4406).
+constraint-dependencies = ["filelock>=4.3.0", "langsmith>=0.18.2"]
 
 # ---------------------------------------------------------------- tooling ---
 
@@ -95,6 +103,21 @@ filterwarnings = ["error::DeprecationWarning:txt2pptx.*"]
 source = ["txt2pptx"]
 branch = true
 
+[tool.mypy]
+plugins = ["pydantic.mypy"]
+packages = ["txt2pptx"]
+mypy_path = "src"
+python_version = "3.11"
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_reexport = true
+
+[[tool.mypy.overrides]]
+module = ["pythoncom", "win32com.*", "lxml.*", "pypdfium2.*", "docx.*"]
+ignore_missing_imports = true
+
 [tool.coverage.report]
+fail_under = 85
 show_missing = true
 skip_covered = true

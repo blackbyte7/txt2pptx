@@ -6,10 +6,13 @@ everywhere else. Slide images are rendered from the PDF with pypdfium2 (no Poppl
 
 from __future__ import annotations
 
+import contextlib
 import html
 import logging
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,7 +20,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+
+from txt2pptx.loaders import chart_rows, iter_shapes
 
 logger = logging.getLogger(__name__)
 
@@ -92,25 +97,8 @@ class PresentationExporter:
         for fmt in sorted(unknown):
             result.errors[fmt] = "unknown format"
 
-        pdf_path: Path | None = None
         if "pdf" in wanted or "images" in wanted:
-            try:
-                pdf_path = self.to_pdf(pptx_path)
-                if "pdf" in wanted:
-                    result.files["pdf"] = [pdf_path]
-            except Exception as exc:
-                logger.warning("PDF export failed: %s", exc)
-                for fmt in ("pdf", "images"):
-                    if fmt in wanted:
-                        result.errors[fmt] = str(exc)
-        if "images" in wanted and pdf_path:
-            try:
-                result.files["images"] = self.to_images(pdf_path, pptx_path.stem)
-            except Exception as exc:
-                logger.warning("Image export failed: %s", exc)
-                result.errors["images"] = str(exc)
-            if "pdf" not in wanted:
-                pdf_path.unlink(missing_ok=True)
+            self._export_pdf_based(pptx_path, wanted, result)
         if "html" in wanted:
             try:
                 result.files["html"] = [self.to_html(pptx_path)]
@@ -119,9 +107,28 @@ class PresentationExporter:
                 result.errors["html"] = str(exc)
         return result
 
+    def _export_pdf_based(self, pptx_path: Path, wanted: list[ExportFormat], result: ExportResult) -> None:
+        # An intermediate PDF goes to a temp dir, so it can neither replace nor delete an exported one.
+        with tempfile.TemporaryDirectory(prefix="txt2pptx-pdf-") as tmp:
+            target_dir = self.output_dir if "pdf" in wanted else Path(tmp)
+            try:
+                pdf_path = self.to_pdf(pptx_path, target_dir / f"{pptx_path.stem}.pdf")
+            except Exception as exc:
+                logger.warning("PDF export failed: %s", exc)
+                result.errors.update({fmt: str(exc) for fmt in wanted if fmt in ("pdf", "images")})
+                return
+            if "pdf" in wanted:
+                result.files["pdf"] = [pdf_path]
+            if "images" in wanted:
+                try:
+                    result.files["images"] = self.to_images(pdf_path, pptx_path.stem)
+                except Exception as exc:
+                    logger.warning("Image export failed: %s", exc)
+                    result.errors["images"] = str(exc)
+
     # --------------------------------------------------------------------------------------- PDF --
-    def to_pdf(self, pptx_path: Path) -> Path:
-        output = self.output_dir / f"{pptx_path.stem}.pdf"
+    def to_pdf(self, pptx_path: Path, output: Path | None = None) -> Path:
+        output = output or self.output_dir / f"{pptx_path.stem}.pdf"
         errors: list[str] = []
         if self._powerpoint:
             try:
@@ -153,13 +160,10 @@ class PresentationExporter:
                 str(tmp_dir),
                 str(pptx_path.resolve()),
             ]
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout, check=False)
-            except subprocess.TimeoutExpired as exc:
-                raise ExportError(f"soffice timed out after {self.timeout}s") from exc
+            returncode, stderr = _run_process_tree(cmd, self.timeout)
             produced = tmp_dir / f"{pptx_path.stem}.pdf"
-            if proc.returncode != 0 or not produced.exists():
-                raise ExportError(f"soffice failed (exit {proc.returncode}): {proc.stderr.strip()[-500:]}")
+            if returncode != 0 or not produced.exists():
+                raise ExportError(f"soffice failed (exit {returncode}): {stderr.strip()[-500:]}")
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(produced), output)
         return output
@@ -213,12 +217,14 @@ class PresentationExporter:
     # -------------------------------------------------------------------------------------- HTML --
     def to_html(self, pptx_path: Path) -> Path:
         from pptx import Presentation
+        from pptx.shapes.picture import Picture
 
         prs = Presentation(str(pptx_path))
         title = prs.core_properties.title or pptx_path.stem
+        language = prs.core_properties.language or "en"
         out: list[str] = [
             "<!DOCTYPE html>",
-            '<html lang="en"><head><meta charset="utf-8">',
+            f'<html lang="{html.escape(language)}"><head><meta charset="utf-8">',
             '<meta name="viewport" content="width=device-width, initial-scale=1">',
             f"<title>{html.escape(title)}</title>",
             "<style>",
@@ -227,7 +233,7 @@ class PresentationExporter:
             "section{border:1px solid #e5e7eb;border-radius:12px;padding:1.25rem 1.5rem;margin:1.25rem 0}",
             "h1{font-size:1.8rem}h2{margin-top:0}.n{color:#6b7280;font-size:.85rem}",
             "table{border-collapse:collapse;margin:.75rem 0}",
-            "td,th{border:1px solid #d1d5db;padding:.35rem .6rem}",
+            "td,th{border:1px solid #d1d5db;padding:.35rem .6rem}caption{text-align:left;font-weight:600}",
             "th{background:#f3f4f6}.notes{color:#4b5563;font-style:italic;border-top:1px dashed #d1d5db;"
             "margin-top:1rem;padding-top:.5rem}@media print{section{break-inside:avoid}}",
             "</style></head><body>",
@@ -238,23 +244,21 @@ class PresentationExporter:
             out.append(f'<section><div class="n">Slide {number}</div>')
             if title_shape is not None and title_shape.text.strip():
                 out.append(f"<h2>{html.escape(title_shape.text)}</h2>")
-            for shape in slide.shapes:
-                if shape == title_shape or shape.name == "Slide Number":
+            for shape in iter_shapes(slide.shapes):
+                if shape == title_shape:
                     continue
                 if shape.name == "Title" and title_shape is None and shape.has_text_frame:
                     out.append(f"<h2>{html.escape(shape.text_frame.text)}</h2>")
                     continue
-                if getattr(shape, "has_table", False) and shape.has_table:
-                    out.append("<table>")
-                    for r, row in enumerate(shape.table.rows):
-                        tag = "th" if r == 0 else "td"
-                        cells = "".join(f"<{tag}>{html.escape(c.text)}</{tag}>" for c in row.cells)
-                        out.append(f"<tr>{cells}</tr>")
-                    out.append("</table>")
-                elif getattr(shape, "has_chart", False) and shape.has_chart:
+                if getattr(shape, "has_table", False):
+                    out.append(_html_table([[c.text for c in row.cells] for row in shape.table.rows]))
+                elif getattr(shape, "has_chart", False):
                     chart = shape.chart
                     name = chart.chart_title.text_frame.text if chart.has_title else "Chart"
-                    out.append(f"<p><em>[Chart: {html.escape(name)}]</em></p>")
+                    out.append(_html_table(chart_rows(chart), caption=name))
+                elif isinstance(shape, Picture):
+                    alt = shape._element.xpath(".//p:cNvPr")[0].get("descr", "")
+                    out.append(f"<p><em>[Image: {html.escape(alt or shape.name)}]</em></p>")
                 elif shape.has_text_frame and shape.text_frame.text.strip():
                     items = [p for p in shape.text_frame.paragraphs if p.text.strip()]
                     out.append("<ul>")
@@ -263,8 +267,9 @@ class PresentationExporter:
                         for p in items
                     ]
                     out.append("</ul>")
-            if slide.has_notes_slide:
-                notes = slide.notes_slide.notes_text_frame.text.strip()
+            notes_frame = slide.notes_slide.notes_text_frame if slide.has_notes_slide else None
+            if notes_frame is not None:
+                notes = notes_frame.text.strip()
                 if notes:
                     out.append(f'<div class="notes">{html.escape(notes)}</div>')
             out.append("</section>")
@@ -272,6 +277,47 @@ class PresentationExporter:
         target = self.output_dir / f"{pptx_path.stem}.html"
         target.write_text("\n".join(out), encoding="utf-8")
         return target
+
+
+def _html_table(rows: list[list[str]], caption: str = "") -> str:
+    parts = ["<table>", f"<caption>{html.escape(caption)}</caption>" if caption else ""]
+    for index, row in enumerate(rows):
+        tag = "th" if index == 0 else "td"
+        parts.append("<tr>" + "".join(f"<{tag}>{html.escape(cell)}</{tag}>" for cell in row) + "</tr>")
+    return "".join([*parts, "</table>"])
+
+
+def _run_process_tree(cmd: list[str], timeout: float) -> tuple[int, str]:
+    """Run *cmd*; on timeout, stop it and everything it started.
+
+    ``soffice`` is only a launcher. Killing it alone would leave ``soffice.bin`` running in the background.
+    """
+    options: dict[str, Any] = (
+        {"creationflags": subprocess.CREATE_NO_WINDOW}
+        if sys.platform == "win32"
+        else {"start_new_session": True}
+    )
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        **options,
+    )
+    try:
+        _, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        proc.kill()
+        proc.communicate()
+        raise ExportError(f"{Path(cmd[0]).stem} timed out after {timeout:g}s") from exc
+    return proc.returncode, stderr
 
 
 # Names produced by PresentationService._new_output_path(): <slug>_<YYYYMMDD-HHMMSS>_<6 hex>

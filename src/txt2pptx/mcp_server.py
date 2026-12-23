@@ -5,15 +5,16 @@ Run it with ``txt2pptx-mcp`` (stdio, for Claude Desktop / Claude Code / IDEs) or
 
 The client's own LLM writes a :class:`~txt2pptx.schemas.PresentationOutline` and calls
 ``create_presentation``. No API key is needed on the server for that path. ``generate_presentation``
-(server-side LLM) is only registered when the server has an OpenAI or Anthropic key configured.
+(server-side LLM) is only registered when the server has an LLM provider configured.
 """
 
 # NOTE: no ``from __future__ import annotations`` here - the MCP SDK inspects real annotations.
 
 import argparse
 import hmac
+import json
 import logging
-import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -21,32 +22,35 @@ import anyio
 import anyio.from_thread
 import anyio.to_thread
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from txt2pptx import __version__
+from txt2pptx.chains import GenerationError
 from txt2pptx.config import Settings, get_settings
-from txt2pptx.llm import MissingAPIKeyError
 from txt2pptx.logging_config import setup_logging
 from txt2pptx.pipeline import GenerationOptions, PresentationResult, PresentationService
 from txt2pptx.prompts import OUTLINE_GUIDELINES
-from txt2pptx.schemas import AnalysisReport, PresentationOutline
-from txt2pptx.templates import TemplateInfo
+from txt2pptx.schemas import AnalysisReport, PresentationOutline, TokenUsage
+from txt2pptx.templates import TemplateInfo, UnknownTemplateError
 
 logger = logging.getLogger(__name__)
 
 PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 ExportFormat = Literal["pdf", "html", "images"]
+# Failures whose message helps the client. The SDK hides the text of any other exception.
+_EXPECTED_ERRORS = (GenerationError, ValueError, PermissionError, FileNotFoundError)
 
 INSTRUCTIONS = f"""\
 txt2pptx renders professional PowerPoint (.pptx) decks.
 
 Preferred workflow: read/understand the user's material yourself, write a PresentationOutline and call
-`create_presentation`. Call `list_templates` to pick a visual style. The result contains the absolute path
-of the .pptx file and a `txt2pptx://exports/...` resource URI with the file contents.
+`create_presentation`. Call `list_templates` to pick a visual style, and `list_images` for pictures that
+`image` elements can show. The result contains the absolute path of the .pptx file and a
+`txt2pptx://exports/...` resource URI with the file contents.
 
 {OUTLINE_GUIDELINES}"""
 
@@ -60,8 +64,9 @@ class DeckResult(BaseModel):
     template: str
     exports: dict[str, list[str]] = Field(default_factory=dict, description="Additional exported files.")
     export_errors: dict[str, str] = Field(default_factory=dict)
-    warnings: list[str] = Field(default_factory=list, description="Rendering notes (e.g. truncated tables).")
+    warnings: list[str] = Field(default_factory=list, description="Rendering notes (e.g. missing images).")
     analysis: AnalysisReport | None = Field(None, description="Heuristic content feedback.")
+    usage: TokenUsage | None = Field(None, description="Tokens used by the server's own LLM, if any.")
 
     @classmethod
     def from_result(cls, result: PresentationResult) -> "DeckResult":
@@ -74,10 +79,11 @@ class DeckResult(BaseModel):
             export_errors=result.export_errors,
             warnings=result.warnings,
             analysis=result.analysis,
+            usage=result.usage,
         )
 
 
-def _progress_reporter(ctx: Context):
+def _progress_reporter(ctx: Context) -> Callable[[float, str], None]:
     def report(fraction: float, message: str) -> None:
         try:
             anyio.from_thread.run(ctx.report_progress, round(fraction * 100), 100, message)
@@ -90,6 +96,7 @@ def _progress_reporter(ctx: Context):
 def create_server(service: PresentationService | None = None) -> MCPServer:
     service = service or PresentationService()
     settings = service.settings
+    limiter = anyio.CapacityLimiter(settings.max_concurrent_jobs)
     mcp = MCPServer(
         name="txt2pptx",
         title="txt2pptx - PowerPoint generator",
@@ -98,9 +105,17 @@ def create_server(service: PresentationService | None = None) -> MCPServer:
         instructions=INSTRUCTIONS,
     )
 
-    def _check_template(name: str) -> None:
-        if name not in service.templates.names():
-            raise ToolError(f"Unknown template {name!r}. Available: {', '.join(service.templates.names())}")
+    async def _run(job: Callable[[], PresentationResult]) -> DeckResult:
+        """Run a blocking *job* in a worker thread and translate failures into readable tool errors."""
+        try:
+            return DeckResult.from_result(await anyio.to_thread.run_sync(job, limiter=limiter))
+        except _EXPECTED_ERRORS as exc:
+            raise ToolError(str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Tool call failed")
+            raise ToolError(
+                f"Internal error ({type(exc).__name__}). See the server log for details."
+            ) from exc
 
     # ------------------------------------------------------------------------------------ tools --
     @mcp.tool(
@@ -110,6 +125,14 @@ def create_server(service: PresentationService | None = None) -> MCPServer:
     def list_templates() -> list[TemplateInfo]:
         """List the available visual templates (name, description, colors)."""
         return service.templates.list_templates()
+
+    @mcp.tool(
+        title="List images",
+        annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False),
+    )
+    def list_images() -> list[str]:
+        """List the pictures on the server that `image` elements can use as their `source`."""
+        return service.list_images()
 
     @mcp.tool(
         title="Create presentation from outline",
@@ -130,24 +153,19 @@ def create_server(service: PresentationService | None = None) -> MCPServer:
         """Render a structured outline into a .pptx deck (deterministic, no LLM call).
 
         Use slide_type 'title' for the first slide and 'closing' for the last. Element types: text
-        (bullets), table, chart (bar/column/stacked_bar/stacked_column/line/pie/doughnut/area) and
-        image_placeholder. Keep at most two content elements per slide.
+        (bullets), table, chart (bar/column/stacked_bar/stacked_column/line/pie/doughnut/area), image
+        (a file from list_images) and image_placeholder. Keep at most two content elements per slide.
         """
-        _check_template(template)
         logger.info("MCP create_presentation: %d slides, template %s", len(outline.slides), template)
-        try:
-            result = await anyio.to_thread.run_sync(
-                lambda: service.build(
-                    outline,
-                    template=template,
-                    template_overrides=template_overrides,
-                    export_formats=export_formats or (),
-                    output_name=output_name,
-                )
+        return await _run(
+            lambda: service.build(
+                outline,
+                template=template,
+                template_overrides=template_overrides,
+                export_formats=export_formats or (),
+                output_name=output_name,
             )
-        except ValueError as exc:
-            raise ToolError(str(exc)) from exc
-        return DeckResult.from_result(result)
+        )
 
     @mcp.tool(
         title="Analyze outline",
@@ -168,11 +186,7 @@ def create_server(service: PresentationService | None = None) -> MCPServer:
         formats: list[ExportFormat],
     ) -> DeckResult:
         """Export a previously generated deck to PDF, slide images (PNG) and/or an HTML handout."""
-        try:
-            result = await anyio.to_thread.run_sync(lambda: service.export(file, formats))
-        except FileNotFoundError as exc:
-            raise ToolError(str(exc)) from exc
-        return DeckResult.from_result(result)
+        return await _run(lambda: service.export(file, formats))
 
     if settings.default_provider():
 
@@ -195,7 +209,6 @@ def create_server(service: PresentationService | None = None) -> MCPServer:
 
             Prefer `create_presentation` when you can write the outline yourself.
             """
-            _check_template(template)
             options = GenerationOptions(
                 style=style,
                 audience=audience,
@@ -206,11 +219,7 @@ def create_server(service: PresentationService | None = None) -> MCPServer:
                 output_name=output_name,
             )
             report = _progress_reporter(ctx)
-            try:
-                result = await anyio.to_thread.run_sync(lambda: service.generate(content, options, report))
-            except (MissingAPIKeyError, ValueError, PermissionError) as exc:
-                raise ToolError(str(exc)) from exc
-            return DeckResult.from_result(result)
+            return await _run(lambda: service.generate(content, options, report))
 
     # -------------------------------------------------------------------------------- resources --
     @mcp.resource(
@@ -220,18 +229,21 @@ def create_server(service: PresentationService | None = None) -> MCPServer:
         mime_type="application/json",
     )
     def outline_schema() -> str:
-        import json
-
         return json.dumps(PresentationOutline.model_json_schema(), indent=2)
 
     @mcp.resource("txt2pptx://templates/{name}", title="Template definition", mime_type="application/json")
     def template_resource(name: str) -> str:
-        return service.templates.get(name).model_dump_json(indent=2)
+        try:
+            return service.templates.get(name).model_dump_json(indent=2)
+        except UnknownTemplateError as exc:
+            raise ResourceNotFoundError(str(exc)) from exc
 
     @mcp.resource("txt2pptx://exports/{filename}", title="Generated deck", mime_type=PPTX_MIME)
     def export_resource(filename: str) -> bytes:
-        path = service.resolve_output_file(Path(filename).name)
-        return path.read_bytes()
+        try:
+            return service.resolve_output_file(Path(filename).name).read_bytes()
+        except FileNotFoundError as exc:
+            raise ResourceNotFoundError(str(exc)) from exc
 
     # ---------------------------------------------------------------------------------- prompts --
     @mcp.prompt(title="Create a slide deck")
@@ -270,14 +282,16 @@ class BearerTokenMiddleware:
 
     def __init__(self, app: ASGIApp, token: str):
         self.app = app
-        self._expected = f"Bearer {token}".encode()
+        self._token = token.encode()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
             await self.app(scope, receive, send)
             return
-        supplied = dict(scope.get("headers") or []).get(b"authorization", b"")
-        if scope["type"] == "http" and hmac.compare_digest(supplied, self._expected):
+        header: bytes = dict(scope.get("headers") or []).get(b"authorization", b"")
+        scheme, _, supplied = header.partition(b" ")
+        authorized = scheme.lower() == b"bearer" and hmac.compare_digest(supplied.strip(), self._token)
+        if scope["type"] == "http" and authorized:
             await self.app(scope, receive, send)
             return
         if scope["type"] == "websocket":
@@ -335,7 +349,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     settings = get_settings()
-    if "TXT2PPTX_HOME" not in os.environ:
+    if "home" not in settings.model_fields_set:  # set neither in the environment nor in an env file
         # MCP clients start servers from arbitrary working directories; use a stable per-user location.
         settings.home = Path.home() / "txt2pptx"
     setup_logging(settings.log_level, settings.log_path)

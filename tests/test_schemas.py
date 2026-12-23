@@ -85,7 +85,7 @@ def test_invalid_outlines_rejected(bad):
 
 
 def test_unsafe_review_gets_default_warning():
-    review = CodeSafetyReview(is_safe=False, assessment="nope")
+    review = CodeSafetyReview(is_safe=False, warnings=[], assessment="nope")
     assert review.warnings
 
 
@@ -160,3 +160,22 @@ def test_limits_allow_realistic_content():
     )
     assert len(outline.slides) == 50
     assert PresentationOutline.model_json_schema()["properties"]["slides"]["maxItems"] == 200
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("1,234", 1234), ("1,234.5", 1234.5), ("1.234,5", 1234.5), ("1.234.567", 1234567), ("3,5", 3.5),
+        ("12 500", 12500), ("1\u2019234.50", 1234.5), ("1'234", 1234), ("CHF 12", 12), ("12 SEK", 12), ("NAN", None), ("(250)", -250), ("-3.5%", -3.5), ("$1.2", 1.2), ("n/a", None), ("", None),
+        (float("nan"), None), (7, 7),
+    ],
+)  # fmt: skip
+def test_number_parsing(raw, expected):
+    chart = ChartElement(categories=["a"], series=[{"name": "s", "values": [raw]}])
+    assert chart.series[0].values == [expected]
+
+
+def test_control_characters_are_removed():
+    slide = SlideOutline(title="A\x0bB\x00C\ud800", speaker_notes="line 1\nline\x07 2")
+    assert "\x00" not in slide.title and "\ud800" not in slide.title and "\x0b" not in slide.title
+    assert slide.speaker_notes == "line 1\nline 2"

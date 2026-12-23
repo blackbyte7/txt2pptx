@@ -1,15 +1,19 @@
 """MCP server tests using the SDK's in-process client."""
 
 import base64
+import threading
 
+import anyio
 import pytest
-from mcp import Client
+from mcp import Client, MCPError
 from pydantic import SecretStr
 
+from tests.helpers import free_port
+from txt2pptx import mcp_server
 from txt2pptx import pipeline as pipeline_module
+from txt2pptx.draft import DraftOutline
 from txt2pptx.mcp_server import _transport_security, create_server
 from txt2pptx.pipeline import PresentationService
-from txt2pptx.schemas import PresentationOutline
 
 pytestmark = pytest.mark.anyio
 
@@ -17,7 +21,13 @@ pytestmark = pytest.mark.anyio
 async def test_tools_listed_without_llm_tool(service):
     async with Client(create_server(service)) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
-    assert set(tools) == {"list_templates", "create_presentation", "analyze_outline", "export_presentation"}
+    assert set(tools) == {
+        "list_templates",
+        "list_images",
+        "create_presentation",
+        "analyze_outline",
+        "export_presentation",
+    }
     assert tools["list_templates"].annotations.read_only_hint is True
     assert "outline" in tools["create_presentation"].input_schema["properties"]
 
@@ -83,16 +93,16 @@ async def test_schema_and_template_resources(service):
     assert [p.name for p in prompts.prompts] == ["create_deck"]
 
 
-async def test_generate_presentation_tool(settings, monkeypatch, fake_llm_factory, sample_outline):
+async def test_generate_presentation_tool(settings, monkeypatch, fake_llm_factory, draft):
     settings.openai_api_key = SecretStr("sk-test")
-    fake = fake_llm_factory({PresentationOutline: PresentationOutline.model_validate(sample_outline)})
+    fake = fake_llm_factory({DraftOutline: draft})
     monkeypatch.setattr(pipeline_module, "create_chat_model", lambda *a, **k: fake)
     async with Client(create_server(PresentationService(settings))) as client:
         result = await client.call_tool(
             "generate_presentation", {"content": "Notes about AI testing", "max_slides": 5}
         )
     assert not result.is_error, result.content
-    assert result.structured_content["slide_count"] == 5
+    assert result.structured_content["slide_count"] == 4
 
 
 def test_transport_security(settings):
@@ -190,9 +200,7 @@ def test_main_refuses_public_bind_without_token(monkeypatch, tmp_path):
 
 @pytest.fixture
 def http_server(tmp_path):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     exe = Path(sys.executable).with_name("txt2pptx-mcp" + (".exe" if os.name == "nt" else ""))
     env = {
         **os.environ,
@@ -245,3 +253,89 @@ async def test_oversized_outline_rejected(service):
     async with Client(create_server(service)) as client:
         result = await client.call_tool("create_presentation", {"outline": huge})
     assert result.is_error
+
+
+async def test_middleware_scheme_is_case_insensitive():
+    assert (await _call_asgi(None, [("authorization", f"bearer {TOKEN}")]))[0] == ["http"]
+
+
+async def test_images_tool_and_element(service, sample_outline):
+    from PIL import Image
+
+    service.settings.images_path.mkdir()
+    Image.new("RGB", (20, 10)).save(service.settings.images_path / "team.png")
+    sample_outline["slides"][1]["content_elements"].append({"element_type": "image", "source": "team.png"})
+    async with Client(create_server(service)) as client:
+        listed = await client.call_tool("list_images", {})
+        built = await client.call_tool("create_presentation", {"outline": sample_outline})
+    assert listed.structured_content["result"] == ["team.png"]
+    assert built.structured_content["warnings"] == []
+
+
+async def test_llm_failures_reach_the_client(settings, monkeypatch, fake_llm_factory):
+    """The SDK hides the text of unexpected exceptions, so expected ones must be converted."""
+    settings.openai_api_key = SecretStr("sk-test")
+    fake = fake_llm_factory({DraftOutline: RuntimeError("provider says no")})
+    monkeypatch.setattr(pipeline_module, "create_chat_model", lambda *a, **k: fake)
+    async with Client(create_server(PresentationService(settings))) as client:
+        result = await client.call_tool("generate_presentation", {"content": "x"})
+    assert result.is_error and "provider says no" in result.content[0].text
+
+
+async def test_unexpected_errors_do_not_leak_details(service, sample_outline, monkeypatch):
+    def fail(*_, **__):
+        raise RuntimeError("/srv/secret/path")
+
+    monkeypatch.setattr(service, "build", fail)
+    async with Client(create_server(service)) as client:
+        result = await client.call_tool("create_presentation", {"outline": sample_outline})
+    assert result.is_error
+    assert "RuntimeError" in result.content[0].text and "secret" not in result.content[0].text
+
+
+async def test_concurrent_jobs_are_limited(settings, sample_outline, monkeypatch):
+    settings.max_concurrent_jobs = 2
+    service = PresentationService(settings)
+    build, running, peak, lock = service.build, 0, 0, threading.Lock()
+
+    def tracked(*args, **kwargs):
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        time.sleep(0.1)
+        try:
+            return build(*args, **kwargs)
+        finally:
+            with lock:
+                running -= 1
+
+    monkeypatch.setattr(service, "build", tracked)
+    async with Client(create_server(service)) as client, anyio.create_task_group() as group:
+        for _ in range(6):
+            group.start_soon(client.call_tool, "create_presentation", {"outline": sample_outline})
+    assert peak == 2
+
+
+async def test_exports_resource_only_serves_generated_decks(service):
+    """Regression: any file in the output directory could be read."""
+    (service.output_dir / "salaries.txt").write_text("private")
+    async with Client(create_server(service)) as client:
+        for uri in ("txt2pptx://exports/salaries.txt", "txt2pptx://templates/nope"):
+            with pytest.raises(MCPError):
+                await client.read_resource(uri)
+
+
+@pytest.mark.parametrize("configured", ["environment", "env file", "nowhere"])
+def test_home_directory(configured, monkeypatch, tmp_path):
+    """Regression: TXT2PPTX_HOME from an env file was ignored."""
+    if configured == "environment":
+        monkeypatch.setenv("TXT2PPTX_HOME", str(tmp_path / "decks"))
+    elif configured == "env file":
+        (tmp_path / ".env").write_text(f"TXT2PPTX_HOME={(tmp_path / 'decks').as_posix()}")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "user")
+    monkeypatch.setenv("TXT2PPTX_LOG_DIR", "")
+    monkeypatch.setattr(mcp_server.MCPServer, "run", lambda *a, **k: None)
+    main([])
+    expected = tmp_path / ("user/txt2pptx" if configured == "nowhere" else "decks")
+    assert (expected / "exports").is_dir()

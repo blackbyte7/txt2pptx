@@ -1,11 +1,13 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1
 # txt2pptx: web UI (default) or MCP server.
 #   docker build -t txt2pptx .
-#   docker run --rm -p 7860:7860 -e OPENAI_API_KEY=... -v txt2pptx-data:/data txt2pptx
-#   docker run --rm -p 8000:8000 -v txt2pptx-data:/data txt2pptx mcp --transport streamable-http --host 0.0.0.0
+#   docker run --rm -p 127.0.0.1:7860:7860 -e OPENAI_API_KEY=... -v txt2pptx-data:/data txt2pptx
+#   docker run --rm -p 127.0.0.1:8000:8000 -e TXT2PPTX_MCP_AUTH_TOKEN=... -v txt2pptx-data:/data \
+#       txt2pptx mcp --transport streamable-http
+#   docker run --rm -i -v "$PWD:/data" -u "$(id -u):$(id -g)" txt2pptx build - -o deck.pptx < outline.json
 
-FROM python:3.13-slim AS builder
-COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /usr/local/bin/uv
+FROM python:3.15-slim AS builder
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
@@ -21,12 +23,14 @@ COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --all-extras --no-editable
 
-FROM python:3.13-slim AS runtime
-# LibreOffice for PDF/PNG export; Carlito/Caladea are metric-compatible with Calibri/Cambria.
+FROM python:3.15-slim AS runtime
+# LibreOffice for PDF/PNG export. Fonts: Carlito/Caladea have the metrics of Calibri/Cambria, Noto covers
+# most other scripts including Chinese, Japanese and Korean.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libreoffice-impress-nogui \
-        fonts-crosextra-carlito fonts-crosextra-caladea fonts-liberation2 fonts-dejavu-core fonts-noto-core \
+        fonts-crosextra-carlito fonts-crosextra-caladea fonts-liberation2 fonts-dejavu-core \
+        fonts-noto-core fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --home-dir /data app
 
@@ -37,8 +41,7 @@ ENV PATH="/opt/venv/bin:$PATH" \
     HOME=/data \
     TXT2PPTX_HOME=/data \
     TXT2PPTX_SERVER_NAME=0.0.0.0 \
-    TXT2PPTX_MCP_HOST=0.0.0.0 \
-    GRADIO_ANALYTICS_ENABLED=False
+    TXT2PPTX_MCP_HOST=0.0.0.0
 
 USER app
 WORKDIR /data

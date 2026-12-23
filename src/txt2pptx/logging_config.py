@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import warnings
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -17,8 +18,13 @@ _FORMAT = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
 _NOISY_LOGGERS = ("httpx", "httpcore", "openai", "anthropic", "urllib3", "gradio", "uvicorn.access")
 
 
-def setup_logging(level: str = "INFO", log_dir: Path | None = None) -> logging.Logger:
-    """Configure the ``txt2pptx`` logger hierarchy (idempotent)."""
+def setup_logging(
+    level: str = "INFO", log_dir: Path | None = None, *, console_level: str | None = None
+) -> logging.Logger:
+    """Configure the ``txt2pptx`` logger hierarchy (idempotent).
+
+    *console_level* makes the console quieter than the log file, e.g. for one-shot commands.
+    """
     numeric_level = logging.getLevelNamesMapping().get(level.upper(), logging.INFO)
     app_logger = logging.getLogger(LOGGER_NAME)
     app_logger.setLevel(numeric_level)
@@ -31,6 +37,8 @@ def setup_logging(level: str = "INFO", log_dir: Path | None = None) -> logging.L
     formatter = logging.Formatter(_FORMAT)
     console = logging.StreamHandler(sys.stderr)
     console.setFormatter(formatter)
+    if console_level:
+        console.setLevel(console_level)
     app_logger.addHandler(console)
 
     if log_dir is not None:
@@ -44,6 +52,8 @@ def setup_logging(level: str = "INFO", log_dir: Path | None = None) -> logging.L
         except OSError as exc:  # read-only FS, permissions ...
             app_logger.warning("File logging disabled (%s): %s", log_dir, exc)
 
+    # LangChain re-serializes OpenAI's parsed answers, which Pydantic comments with a harmless warning.
+    warnings.filterwarnings("ignore", message="Pydantic serializer warnings", category=UserWarning)
     for name in _NOISY_LOGGERS:
         logging.getLogger(name).setLevel(max(numeric_level, logging.WARNING))
 

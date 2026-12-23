@@ -17,9 +17,16 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from txt2pptx.colors import extend_palette
+from txt2pptx.schemas import describe_validation_error
+
 logger = logging.getLogger(__name__)
 
 _HEX = re.compile(r"^#?[0-9A-Fa-f]{6}$")
+
+
+class UnknownTemplateError(ValueError):
+    pass
 
 
 class FontSpec(BaseModel):
@@ -41,6 +48,8 @@ class TemplateColors(BaseModel):
     accent2: str = "#0EA5E9"
     accent3: str = "#10B981"
     accent4: str = "#F59E0B"
+    accent5: str | None = None  # derived from the other colors when unset
+    accent6: str | None = None
     text_light: str = "#6B7280"
     surface: str = "#FFFFFF"
     surface_alt: str = "#F3F4F6"
@@ -55,8 +64,11 @@ class TemplateColors(BaseModel):
             raise ValueError(f"invalid color {value!r}; expected #RRGGBB")
         return value if value.startswith("#") else f"#{value}"
 
-    def series_palette(self) -> list[str]:
-        return [self.accent1, self.accent2, self.accent3, self.accent4]
+    def series_palette(self, size: int = 12) -> list[str]:
+        """Distinguishable chart colors: the accents, then shades and hues derived from them."""
+        accents = [self.accent1, self.accent2, self.accent3, self.accent4]
+        accents += [c for c in (self.accent5, self.accent6) if c]
+        return extend_palette(accents, self.background, size)
 
 
 class TemplateFonts(BaseModel):
@@ -112,17 +124,21 @@ class TemplateManager:
             return
         for path in sorted(directory.glob("*.json")):
             try:
-                self._register(path.stem, path.read_text(encoding="utf-8"), source=str(path))
-            except OSError as exc:
+                self._register(path.stem, path.read_text(encoding="utf-8-sig"), source=str(path))
+            except (OSError, UnicodeDecodeError) as exc:
                 logger.warning("Could not read template %s: %s", path, exc)
 
     def _register(self, stem: str, raw: str, *, source: str) -> None:
         try:
             data = json.loads(raw)
-            data.setdefault("name", stem)
+            if isinstance(data, dict):
+                data.setdefault("name", stem)
             template = Template.model_validate(data)
-        except (json.JSONDecodeError, ValidationError) as exc:
-            logger.warning("Skipping invalid template %s (%s): %s", stem, source, exc)
+        except ValidationError as exc:
+            logger.warning("Skipping template %s: %s", source, describe_validation_error(exc))
+            return
+        except ValueError as exc:
+            logger.warning("Skipping template %s: not valid JSON (%s)", source, exc)
             return
         self._templates[template.name] = template
         logger.debug("Loaded template %r from %s", template.name, source)
@@ -146,7 +162,9 @@ class TemplateManager:
         try:
             return self._templates[name].model_copy(deep=True)
         except KeyError:
-            raise KeyError(f"Unknown template {name!r}. Available: {', '.join(self.names())}") from None
+            raise UnknownTemplateError(
+                f"Unknown template {name!r}. Available: {', '.join(self.names())}"
+            ) from None
 
     def customize(self, name: str, overrides: dict[str, Any] | None) -> Template:
         """Return a validated copy of template *name* with *overrides* deep-merged in."""
@@ -158,7 +176,7 @@ class TemplateManager:
         try:
             return Template.model_validate(merged)
         except ValidationError as exc:
-            raise ValueError(f"Invalid template customization: {exc}") from exc
+            raise ValueError(f"Invalid template customization: {describe_validation_error(exc)}") from exc
 
 
 def _normalise_overrides(overrides: dict[str, Any]) -> dict[str, Any]:

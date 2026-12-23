@@ -2,7 +2,8 @@ import json
 
 import pytest
 
-from txt2pptx.templates import TemplateManager
+from txt2pptx.colors import contrast, distance
+from txt2pptx.templates import TemplateManager, UnknownTemplateError
 
 
 def test_builtin_templates_load():
@@ -21,7 +22,7 @@ def test_get_returns_copy():
 
 
 def test_unknown_template():
-    with pytest.raises(KeyError, match="Available"):
+    with pytest.raises(UnknownTemplateError, match="Available"):
         TemplateManager().get("nope")
 
 
@@ -56,6 +57,20 @@ def test_customize_deep_merges_and_supports_legacy_font_strings():
 def test_customize_rejects_invalid_values():
     with pytest.raises(ValueError, match="Invalid template customization"):
         TemplateManager().customize("professional", {"colors": {"accent1": "blue"}})
+
+
+@pytest.mark.parametrize("name", TemplateManager().names())
+def test_builtin_templates_are_readable(name):
+    """WCAG AA: 4.5:1 for text, 3:1 for chart colors; and all chart colors must be distinguishable."""
+    colors = TemplateManager().get(name).colors
+    for role in ("text", "text_light", "title"):
+        color = getattr(colors, role) or colors.text
+        assert contrast(color, colors.background) >= 4.5, role
+    assert contrast(colors.on_accent, colors.accent1) >= 4.5
+    palette = colors.series_palette(12)
+    assert len(set(palette)) == 12
+    assert min(contrast(c, colors.background) for c in palette[4:]) >= 3.0
+    assert min(distance(a, b) for i, a in enumerate(palette) for b in palette[:i]) > 0.08
 
 
 def test_list_templates_info():

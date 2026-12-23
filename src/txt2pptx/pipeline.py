@@ -10,10 +10,11 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from langchain_core.callbacks import get_usage_metadata_callback
 from langchain_core.documents import Document
 from langchain_core.language_models import BaseChatModel
 from langchain_core.retrievers import BaseRetriever
@@ -22,19 +23,21 @@ from pydantic import BaseModel, Field
 from txt2pptx.analyzers import ContentAnalyzer
 from txt2pptx.chains import generate_code, generate_outline, review_code, review_outline
 from txt2pptx.config import Settings, get_settings
-from txt2pptx.exporters import PresentationExporter, cleanup_old_files
+from txt2pptx.exporters import GENERATED_NAME, PresentationExporter, cleanup_old_files
+from txt2pptx.images import ImageLibrary
 from txt2pptx.llm import create_chat_model, resolve_provider
 from txt2pptx.loaders import load_documents, load_text
 from txt2pptx.pptx_generator import PPTXGenerator
 from txt2pptx.rag import DocumentationIndex, openai_embeddings
 from txt2pptx.sandbox import execute_presentation_code
-from txt2pptx.schemas import AnalysisReport, PresentationOutline, QualityReview
+from txt2pptx.schemas import AnalysisReport, PresentationOutline, QualityReview, TokenUsage
 from txt2pptx.templates import TemplateManager
 
 logger = logging.getLogger(__name__)
 
 GenerationMethod = Literal["outline", "code"]
 ProgressCallback = Callable[[float, str], None]
+_CLEANUP_INTERVAL_SECONDS = 600
 
 
 def _no_progress(_fraction: float, _message: str) -> None:
@@ -59,8 +62,9 @@ class GenerationOptions:
     export_formats: Sequence[str] = ()
     analyze: bool = True
     ai_review: bool = False
-    use_rag: bool = True
+    use_rag: bool = True  # only affects method="code"
     output_name: str | None = None
+    images: Sequence[Path] = ()
 
 
 class PresentationResult(BaseModel):
@@ -73,6 +77,7 @@ class PresentationResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     analysis: AnalysisReport | None = None
     review: QualityReview | None = None
+    usage: TokenUsage | None = Field(None, description="LLM tokens used (absent when no LLM was called).")
     outline: PresentationOutline | None = None
 
     def all_files(self) -> list[Path]:
@@ -92,7 +97,8 @@ class PresentationService:
         self._reference_docs: list[Document] | None = None
         self._indexes: dict[str, DocumentationIndex] = {}
         self._lock = threading.Lock()
-        cleanup_old_files(self.output_dir, s.export_retention_hours)
+        self._next_cleanup = 0.0
+        self._cleanup()
 
     # ------------------------------------------------------------------------------ deterministic --
     def build(
@@ -106,16 +112,21 @@ class PresentationService:
         analyze: bool = True,
         method: str = "outline",
         extra_warnings: Sequence[str] = (),
+        images: Sequence[Path] = (),
     ) -> PresentationResult:
-        """Render an outline to .pptx (and optional exports). No LLM involved."""
+        """Render an outline to .pptx (and optional exports). No LLM involved.
+
+        ``image`` elements refer to *images* by file name, or to files in the configured images directory.
+        """
+        self._cleanup()
         if not isinstance(outline, PresentationOutline):
             outline = PresentationOutline.model_validate(outline)
         tpl = self.templates.customize(template, template_overrides)
         path = self._new_output_path(output_name or outline.metadata.title or outline.slides[0].title)
-        render = PPTXGenerator(tpl).save(outline, path)
+        render = PPTXGenerator(tpl, self._images(images)).save(outline, path)
         result = PresentationResult(
             pptx_path=path.resolve(),
-            slide_count=len(outline.slides),
+            slide_count=len(render.presentation.slides),  # long tables add continuation slides
             template=tpl.name,
             method=method,
             warnings=[*extra_warnings, *render.warnings],
@@ -127,14 +138,27 @@ class PresentationService:
         return result
 
     def export(self, pptx_file: str | Path, formats: Sequence[str]) -> PresentationResult:
-        """Export a previously generated deck (must live in the output directory)."""
+        """Export a deck this service generated earlier (must live in the output directory)."""
+        path = self.resolve_output_file(pptx_file)
+        if path.suffix != ".pptx":
+            raise FileNotFoundError(f"{path.name!r} is not a .pptx file")
+        return self.export_local_file(path, formats)
+
+    def export_local_file(self, path: Path, formats: Sequence[str]) -> PresentationResult:
+        """Export any deck on this machine. Only for trusted callers such as the CLI."""
         from pptx import Presentation
 
-        path = self.resolve_output_file(pptx_file)
+        self._cleanup()
         slide_count = len(Presentation(str(path)).slides)
-        result = PresentationResult(pptx_path=path, slide_count=slide_count, template="", method="export")
+        result = PresentationResult(
+            pptx_path=path.resolve(), slide_count=slide_count, template="", method="export"
+        )
         self._export_into(result, formats)
         return result
+
+    def list_images(self) -> list[str]:
+        """File names in the images directory that ``image`` elements may use as their source."""
+        return self._images(()).names()
 
     def analyze(self, outline: PresentationOutline | dict[str, Any]) -> AnalysisReport:
         if not isinstance(outline, PresentationOutline):
@@ -149,16 +173,33 @@ class PresentationService:
         progress: ProgressCallback = _no_progress,
     ) -> PresentationResult:
         """Create a deck from free text using the configured LLM."""
-        options = options or GenerationOptions()
+        with get_usage_metadata_callback() as tokens:
+            result = self._generate(content, options or GenerationOptions(), progress)
+        if tokens.usage_metadata:
+            result.usage = TokenUsage(
+                input_tokens=sum(u["input_tokens"] for u in tokens.usage_metadata.values()),
+                output_tokens=sum(u["output_tokens"] for u in tokens.usage_metadata.values()),
+            )
+        return result
+
+    def _generate(
+        self, content: str, options: GenerationOptions, progress: ProgressCallback
+    ) -> PresentationResult:
         content, warnings = self._prepare_content(content)
         max_slides = max(1, min(options.max_slides, self.settings.max_slides))
+        # Fail on a bad template or option before paying for an LLM call.
+        self.templates.customize(options.template, options.template_overrides)
+        if options.method == "code" and not self.settings.enable_code_execution:
+            raise CodeExecutionDisabledError(
+                "Code generation mode is disabled. Set TXT2PPTX_ENABLE_CODE_EXECUTION=true to enable it."
+            )
 
         progress(0.05, "Connecting to the language model")
         llm = self._llm(options)
-        retriever = self._retriever(options) if options.use_rag else None
+        structured = self.settings.llm_structured_output
 
         if options.method == "code":
-            return self._generate_via_code(content, options, llm, retriever, warnings, progress)
+            return self._generate_via_code(content, options, llm, warnings, progress)
 
         progress(0.15, "Drafting the slide outline")
         outline = generate_outline(
@@ -167,13 +208,14 @@ class PresentationService:
             style=options.style,
             audience=options.audience,
             max_slides=max_slides,
-            retriever=retriever,
+            images=self._images(options.images).names(),
+            method=structured,
         )
         review = None
         if options.ai_review:
             progress(0.6, "Reviewing the outline")
             try:
-                review = review_outline(llm, outline, audience=options.audience)
+                review = review_outline(llm, outline, audience=options.audience, method=structured)
             except Exception as exc:
                 warnings.append(f"AI review skipped: {exc}")
 
@@ -186,6 +228,7 @@ class PresentationService:
             output_name=options.output_name,
             analyze=options.analyze,
             extra_warnings=warnings,
+            images=options.images,
         )
         result.review = review
         if options.export_formats:
@@ -207,10 +250,12 @@ class PresentationService:
             max_chars=self.settings.max_input_chars + 1,  # +1 keeps the truncation warning accurate
         )
         if not text.strip():
-            raise ValueError("No text could be extracted from the document.")
+            raise ValueError(
+                "No text could be extracted. Scanned documents need OCR (text recognition) first."
+            )
         options = options or GenerationOptions()
         if not options.output_name:
-            options.output_name = Path(path).stem
+            options = replace(options, output_name=Path(path).stem)
         return self.generate(text, options, progress)
 
     def _generate_via_code(
@@ -218,21 +263,22 @@ class PresentationService:
         content: str,
         options: GenerationOptions,
         llm: BaseChatModel,
-        retriever: BaseRetriever | None,
         warnings: list[str],
         progress: ProgressCallback,
     ) -> PresentationResult:
-        if not self.settings.enable_code_execution:
-            raise CodeExecutionDisabledError(
-                "Code generation mode is disabled. Set TXT2PPTX_ENABLE_CODE_EXECUTION=true to enable it."
-            )
+        structured = self.settings.llm_structured_output
         tpl = self.templates.customize(options.template, options.template_overrides)
         progress(0.15, "Writing python-pptx code")
         generated = generate_code(
-            llm, content, style=options.style, template_data=tpl.model_dump(), retriever=retriever
+            llm,
+            content,
+            style=options.style,
+            template_data=tpl.model_dump(),
+            retriever=self._retriever(options) if options.use_rag else None,
+            method=structured,
         )
         progress(0.55, "Reviewing generated code")
-        verdict = review_code(llm, generated.python_code)
+        verdict = review_code(llm, generated.python_code, method=structured)
         if not verdict.is_safe:
             raise PermissionError("Generated code rejected: " + "; ".join(verdict.warnings))
         progress(0.7, "Running generated code in an isolated process")
@@ -255,6 +301,17 @@ class PresentationService:
         return result
 
     # --------------------------------------------------------------------------------- helpers --
+    def _cleanup(self) -> None:
+        """Apply export retention; runs at startup and then regularly while the service is in use."""
+        with self._lock:
+            if time.monotonic() < self._next_cleanup:
+                return
+            self._next_cleanup = time.monotonic() + _CLEANUP_INTERVAL_SECONDS
+        cleanup_old_files(self.output_dir, self.settings.export_retention_hours)
+
+    def _images(self, files: Sequence[Path]) -> ImageLibrary:
+        return ImageLibrary(self.settings.images_path, files)
+
     def _prepare_content(self, content: str) -> tuple[str, list[str]]:
         content = (content or "").strip()
         if not content:
@@ -270,13 +327,14 @@ class PresentationService:
         return create_chat_model(self.settings, options.provider, options.api_key, options.model)
 
     def _retriever(self, options: GenerationOptions) -> BaseRetriever | None:
+        """python-pptx documentation for code mode. Needs OpenAI embeddings, so only with that provider."""
         docs_path = self.settings.resolved_docs_path
         if not docs_path or not docs_path.is_file():
             return None
-        provider = resolve_provider(self.settings, options.provider)
-        key = (options.api_key if provider == "openai" else None) or self.settings.api_key_for("openai")
+        if resolve_provider(self.settings, options.provider) != "openai" or self.settings.openai_base_url:
+            return None
+        key = options.api_key or self.settings.api_key_for("openai")
         if not key:
-            logger.info("Reference-doc retrieval needs an OpenAI key for embeddings; skipping.")
             return None
         index_id = hashlib.sha256(f"{key}|{self.settings.embedding_model}".encode()).hexdigest()
         try:
@@ -309,11 +367,15 @@ class PresentationService:
         return self.output_dir / f"{slugify(name)}_{stamp}_{uuid.uuid4().hex[:6]}.pptx"
 
     def resolve_output_file(self, name: str | Path) -> Path:
-        """Resolve *name* (relative or absolute) inside the output directory, rejecting path traversal."""
+        """Find a file txt2pptx generated, given its name or path.
+
+        The output directory may also hold the user's own files, so anything that is not directly inside it
+        or does not follow our naming scheme is treated as non-existent.
+        """
         base = self.output_dir.resolve()
         raw = Path(name)
         candidate = (raw if raw.is_absolute() else base / raw).resolve()
-        if not candidate.is_relative_to(base) or not candidate.is_file():
+        if candidate.parent != base or not GENERATED_NAME.match(candidate.name) or not candidate.is_file():
             raise FileNotFoundError(f"No generated file {str(name)!r} in the output directory")
         return candidate
 
