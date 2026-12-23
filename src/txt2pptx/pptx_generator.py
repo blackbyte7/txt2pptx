@@ -21,6 +21,7 @@ from pptx.oxml import parse_xml
 from pptx.oxml.ns import nsdecls, qn
 from pptx.util import Inches, Pt
 
+from txt2pptx.colors import contrast
 from txt2pptx.images import ImageError, ImageLibrary
 from txt2pptx.layout import (
     ACCENT_BAR_TOP,
@@ -351,7 +352,13 @@ class PPTXGenerator:
         # Headings are bold and therefore wider than the estimate for regular text.
         width = int(shape.width * (0.92 if heading.bold else 1.0))
         size = fit_font_size(
-            [(text, 0)], width, shape.height, heading.size + extra_size, min_pt=18, line_spacing=1.1
+            [(text, 0)],
+            width,
+            shape.height,
+            heading.size + extra_size,
+            min_pt=18,
+            line_spacing=1.1,
+            font=heading.name,
         )
         spec = _Font(self.heading_font, size, "title", heading.bold, heading.italic)
         self._write(tf.paragraphs[0], text, spec)
@@ -361,11 +368,16 @@ class PPTXGenerator:
         tf.word_wrap = True
         tf.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
         lines = [line for line in text.splitlines() if line.strip()] or [text]
-        size = fit_font_size([(line, 0) for line in lines], shape.width, shape.height, size, min_pt=12)
+        size = self._fit_body([(line, 0) for line in lines], shape.width, shape.height, size, min_pt=12)
         for i, line in enumerate(lines):
             p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
             _set_bullet(p, None)
             self._write(p, line, self._body_font(size, color="text_light"))
+
+    def _fit_body(
+        self, lines: list[tuple[str, int]], width: int, height: int, base: float, *, min_pt: float
+    ) -> float:
+        return fit_font_size(lines, width, height, base, min_pt=min_pt, font=self.fonts.body.name)
 
     def _text_size(self, box: Box) -> float:
         """Preferred size of body text in *box*."""
@@ -379,7 +391,7 @@ class PPTXGenerator:
 
         bullets = [b for b in element.bullet_points if b.strip()]
         lines = ([(element.title, 0)] if element.title else []) + [(b, element.level + 1) for b in bullets]
-        size = fit_font_size(lines, box.width, box.height, self._text_size(box), min_pt=11)
+        size = self._fit_body(lines, box.width, box.height, self._text_size(box), min_pt=11)
         paragraphs = iter([tf.paragraphs[0]])
 
         def next_paragraph() -> Any:
@@ -435,7 +447,7 @@ class PPTXGenerator:
         height = Inches(0.42)
         tb = slide.shapes.add_textbox(box.left, box.top, box.width, height)
         tb.text_frame.word_wrap = True
-        size = fit_font_size([(text, 0)], box.width, height, self.fonts.body.size, min_pt=11)
+        size = self._fit_body([(text, 0)], box.width, height, self.fonts.body.size, min_pt=11)
         self._write(tb.text_frame.paragraphs[0], text, self._body_font(size, bold=True))
         return box.shrink_top(height + Inches(0.05))
 
@@ -452,7 +464,7 @@ class PPTXGenerator:
         values = [list(r[:n_cols]) + [None] * (n_cols - len(r)) for r in element.rows]
         rows = [[_format_cell(v) for v in row] for row in values]
         base = min(self.fonts.body.size - 2, 16)
-        plan = layout_table(element.headers, rows, box.width, box.height, base)
+        plan = layout_table(element.headers, rows, box.width, box.height, base, font=self.fonts.body.name)
         rows = rows[: plan.rows_that_fit]
 
         height = sum(plan.row_heights)
@@ -574,13 +586,14 @@ class PPTXGenerator:
         self._paint(chart.category_axis.tick_labels.font.color, "text")
 
     def _style_pie(self, plot: Any, kind: str) -> None:
-        for i in range(len(list(plot.categories))):
-            point = plot.series[0].points[i]
+        series = plot.series[0]
+        n = len(list(plot.categories))
+        for i in range(n):
+            point = series.points[i]
             point.format.fill.solid()
             self._paint_series(point.format.fill.fore_color, i)
             self._paint(point.format.line.color, "background")
-        plot.has_data_labels = True
-        labels = plot.data_labels
+        labels = series.data_labels
         labels.show_percentage = True
         labels.show_value = False
         labels.number_format = "0%"
@@ -589,13 +602,26 @@ class PPTXGenerator:
         self._paint(labels.font.color, "text")
         if kind == "pie":  # outside labels stay readable regardless of slice color
             labels.position = XL_DATA_LABEL_POSITION.OUTSIDE_END
+            return
+        for i in range(n):  # the labels of a doughnut are on the slices
+            label = series.points[i].data_label
+            role = max(("text", "background"), key=lambda r: self._contrast_to_series(r, i))
+            label.font.size = Pt(12)
+            self._paint(label.font.color, role)
+            _show_only_percentage(label)
+
+    def _contrast_to_series(self, role: str, index: int) -> float:
+        return contrast(getattr(self.colors, role), self._series_color(index))
+
+    def _series_color(self, index: int) -> str:
+        palette = self.colors.series_palette()
+        return palette[index % len(palette)]
 
     def _paint_series(self, color: Any, index: int) -> None:
         if index < 6:
             self._paint(color, f"accent{index + 1}")
             return
-        palette = self.colors.series_palette()
-        color.rgb = RGBColor.from_string(palette[index % len(palette)].lstrip("#"))
+        color.rgb = RGBColor.from_string(self._series_color(index).lstrip("#"))
 
     # ------------------------------------------------------------------------------------ images --
     def _add_image(self, slide: Any, element: ImageElement, box: Box, number: int) -> None:
@@ -618,7 +644,7 @@ class PPTXGenerator:
             tb.text_frame.word_wrap = True
             p = tb.text_frame.paragraphs[0]
             p.alignment = PP_PARAGRAPH_ALIGNMENT.CENTER
-            size = fit_font_size([(element.caption, 0)], box.width, caption_height, 13, min_pt=10)
+            size = self._fit_body([(element.caption, 0)], box.width, caption_height, 13, min_pt=10)
             self._write(p, element.caption, self._body_font(size, color="text_light"))
 
     def _add_image_placeholder(self, slide: Any, description: str, box: Box) -> None:
@@ -655,6 +681,15 @@ def cover_content(slide: SlideOutline) -> tuple[str | None, list[AnyElement]]:
 
 def _continuation(slide: SlideOutline, tables: list[TableElement], part: int) -> SlideOutline:
     return SlideOutline(title=f"{slide.title} ({part})", content_elements=tables)
+
+
+def _show_only_percentage(label: Any) -> None:
+    """Labels of single points do not inherit what to show from the series."""
+    element = label._dLbl
+    element.find(qn("c:showVal")).set("val", "0")
+    element.find(qn("c:showPercent")).set("val", "1")
+    number_format = parse_xml(f'<c:numFmt {nsdecls("c")} formatCode="0%" sourceLinked="0"/>')
+    element.find(qn("c:idx")).addnext(number_format)
 
 
 def _set_alt_text(shape: Any, text: str) -> None:

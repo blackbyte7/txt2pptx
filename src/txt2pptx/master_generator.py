@@ -20,6 +20,7 @@ from txt2pptx.images import ImageLibrary
 from txt2pptx.layout import MARGIN_BOTTOM, MARGIN_X, TITLE_HEIGHT, TITLE_TOP, Box, fit_font_size, grid_boxes
 from txt2pptx.master import (
     FALLBACK_LAYOUTS,
+    TITLES,
     MasterFile,
     all_layouts,
     content_placeholders,
@@ -285,8 +286,15 @@ class MasterGenerator(PPTXGenerator):
             uppercase = run_attribute(layout_ph, lines[-1].level, "cap") == "all"
             measured = [(line.text.upper() if uppercase else line.text, line.level) for line in lines]
             width = int(box.width * (0.92 if wide else 1.0))
+            is_title = layout_ph.placeholder_format.type in TITLES
             size = fit_font_size(
-                measured, width, box.height, base, min_pt=min(min_pt, base), line_spacing=line_spacing
+                measured,
+                width,
+                box.height,
+                base,
+                min_pt=min(min_pt, base),
+                line_spacing=line_spacing,
+                font=(self.fonts.heading if is_title else self.fonts.body).name,
             )
         tf = placeholder.text_frame
         for i, line in enumerate(lines):

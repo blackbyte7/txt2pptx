@@ -25,6 +25,14 @@ _LINE_HEIGHT = 1.2
 _CELL_PADDING_X_PT = 11.6  # left + right cell margin (0.08 in each)
 _CELL_PADDING_Y_PT = 7.6  # top + bottom cell margin (0.05 in each, plus rounding)
 _MAX_ROW_PT = 36.0  # rows grow up to this height when there is room
+# Fonts that are clearly wider than the estimate in `text_width`, with their real width (bold) relative to it.
+_WIDE_FONTS = {
+    "verdana": 1.18,
+    "dejavu sans": 1.18,
+    "consolas": 1.18,
+    "courier new": 1.28,
+    "lucida console": 1.28,
+}
 
 
 @dataclass
@@ -95,6 +103,11 @@ def text_width(text: str) -> float:
     return sum(map(_char_width, text))
 
 
+def font_scale(font: str | None) -> float:
+    """How much wider than estimated by :func:`text_width` text in *font* is."""
+    return _WIDE_FONTS.get((font or "").casefold(), 1.0)
+
+
 def _char_width(char: str) -> float:
     if char.isascii():
         if char in "ijl.,;:|!'`()[] ":
@@ -140,15 +153,17 @@ def fit_font_size(
     *,
     min_pt: float = 10,
     line_spacing: float = 1.25,
+    font: str | None = None,
 ) -> float:
     """Estimate the largest font size (<= *base_pt*) at which *lines* fit into a width x height box."""
     width_pt, height_pt = Emu(width).pt, Emu(height).pt
+    scale = font_scale(font)
     size = base_pt
     while size > min_pt:
         needed = 0.0
         for text, level in lines:
             usable = max(width_pt - 18 - level * 22, 40)
-            needed += count_lines(text, usable / size) * size * line_spacing + 4
+            needed += count_lines(text, usable / (size * scale)) * size * line_spacing + 4
         if needed <= height_pt * 0.92:
             break
         size -= 1
@@ -175,6 +190,7 @@ def layout_table(
     *,
     comfortable_pt: float = 12,
     min_pt: float = 10,
+    font: str | None = None,
 ) -> TableLayout:
     """Choose column widths and a font size, and determine how many rows fit into the box.
 
@@ -182,18 +198,19 @@ def layout_table(
     the more readable *comfortable_pt*.
     """
     width_pt, height_pt = Emu(width).pt, Emu(height).pt
+    scale = font_scale(font)
     base_pt = max(base_pt, min_pt)
     size = base_pt
     while True:
-        columns = _column_widths([headers, *rows], width_pt, size)
-        heights = [_row_height(row, columns, size) for row in [headers, *rows]]
+        columns = _column_widths([headers, *rows], width_pt, size * scale)
+        heights = [_row_height(row, columns, size, scale) for row in [headers, *rows]]
         if sum(heights) <= height_pt:
             fitting = len(rows)
             break
         if size <= min_pt:
             size = min(base_pt, comfortable_pt)
-            columns = _column_widths([headers, *rows], width_pt, size)
-            heights = [_row_height(row, columns, size) for row in [headers, *rows]]
+            columns = _column_widths([headers, *rows], width_pt, size * scale)
+            heights = [_row_height(row, columns, size, scale) for row in [headers, *rows]]
             fitting = _rows_within(heights, height_pt)
             heights = heights[: fitting + 1]
             break
@@ -219,21 +236,21 @@ def _rows_within(heights: list[float], available: float) -> int:
     return len(heights) - 1
 
 
-def _row_height(cells: list[str], columns: list[float], size: float) -> float:
+def _row_height(cells: list[str], columns: list[float], size: float, scale: float) -> float:
     lines = max(
-        count_lines(cell, (column - _CELL_PADDING_X_PT) / size)
+        count_lines(cell, (column - _CELL_PADDING_X_PT) / (size * scale))
         for cell, column in zip(cells, columns, strict=True)
     )
     return lines * size * _LINE_HEIGHT + _CELL_PADDING_Y_PT
 
 
-def _column_widths(rows: list[list[str]], total: float, size: float) -> list[float]:
+def _column_widths(rows: list[list[str]], total: float, em: float) -> list[float]:
     """Widths in points: narrow columns get what they need, wide ones share the rest by content length."""
     columns = list(zip(*rows, strict=True))
     fair = total / len(columns)
 
     def natural(cell: str) -> float:
-        return max(map(text_width, cell.split("\n"))) * size * 1.12 + _CELL_PADDING_X_PT
+        return max(map(text_width, cell.split("\n"))) * em * 1.12 + _CELL_PADDING_X_PT
 
     preferred = [max(natural(cell) for cell in column) for column in columns]
     if sum(preferred) <= total:

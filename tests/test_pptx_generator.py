@@ -9,6 +9,7 @@ from pptx.oxml.ns import qn
 from pptx.shapes.picture import Picture
 from pptx.util import Inches
 
+from txt2pptx.colors import contrast
 from txt2pptx.images import ImageLibrary
 from txt2pptx.layout import Box, count_lines, fit_font_size, grid_boxes, layout_table
 from txt2pptx.pptx_generator import PPTXGenerator
@@ -157,6 +158,23 @@ def test_every_chart_type_renders(render, chart_type):
         assert any("one series" in w for w in result.warnings)
     else:
         assert not result.warnings
+
+
+@pytest.mark.parametrize("template", ["professional", "creative", "minimal", "dark"])
+def test_doughnut_labels_are_readable_on_their_slices(render, template):
+    """Regression: dark labels on dark slices."""
+    values = [40, 30, 15, 10, 5]
+    chart = {"element_type": "chart", "chart_type": "doughnut", "categories": list("abcde"),
+             "series": [{"name": "s", "values": values}]}  # fmt: skip
+    prs, _ = render(_one_slide(chart), template=template)
+    series = _shapes_by_kind(prs.slides[0])["charts"][0].chart.plots[0].series[0]
+    colors = TemplateManager().get(template).colors
+    roles = {MSO_THEME_COLOR.TEXT_1: colors.text, MSO_THEME_COLOR.BACKGROUND_1: colors.background}
+    for i, slice_color in enumerate(colors.series_palette()[: len(values)]):
+        label = series.points[i].data_label
+        assert contrast(roles[label.font.color.theme_color], slice_color) >= 3
+        assert label._dLbl.find(qn("c:showPercent")).get("val") == "1"
+        assert label._dLbl.find(qn("c:showVal")).get("val") == "0"
 
 
 def test_mismatched_series_is_padded_with_warning(render):
@@ -318,6 +336,17 @@ def test_layout_table_gives_short_columns_what_they_need():
     assert table.column_widths[0] < Inches(2) < table.column_widths[1]
     tiny = layout_table(["h"], [["x"]] * 50, Inches(3), Inches(0.5), 16)
     assert tiny.rows_that_fit == 1  # always makes progress
+
+
+def test_wide_fonts_get_more_room():
+    """Regression: "Stations" was broken inside the word in Verdana."""
+    rows = [["42", "word " * 30]]
+    normal = layout_table(["Stations", "Plan"], rows, Inches(8), Inches(3), 14, font="Calibri")
+    wide = layout_table(["Stations", "Plan"], rows, Inches(8), Inches(3), 14, font="Verdana")
+    assert wide.column_widths[0] > normal.column_widths[0] * 1.1
+    lines = [("some words " * 12, 0)]
+    box = (Inches(4), Inches(2))
+    assert fit_font_size(lines, *box, 28, font="Verdana") < fit_font_size(lines, *box, 28)
 
 
 def test_explicit_position_and_image_placeholder(render):

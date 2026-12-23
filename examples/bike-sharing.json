@@ -1,0 +1,147 @@
+{
+  "metadata": { "title": "City bikes: 2026 in review", "author": "Example City Mobility Office", "language": "en" },
+  "slides": [
+    {
+      "slide_type": "title",
+      "title": "City bikes: 2026 in review",
+      "subtitle": "Usage, stations and plans for 2027",
+      "speaker_notes": "Sample data. The decisions we need today are on the last slide."
+    },
+    {
+      "title": "Trips grew 23% in one year",
+      "subtitle": "From 1.88 to 2.32 million trips",
+      "content_elements": [
+        {
+          "element_type": "text",
+          "title": "What drove it",
+          "bullet_points": [
+            "Growth in every quarter, strongest in spring",
+            "Eight new stations at the harbor",
+            "Monthly pass included in the transit ticket"
+          ]
+        },
+        {
+          "element_type": "chart",
+          "chart_type": "column",
+          "title": "Trips per quarter (thousand)",
+          "categories": ["Q1", "Q2", "Q3", "Q4"],
+          "series": [
+            { "name": "2025", "values": [310, 520, 640, 410] },
+            { "name": "2026", "values": [380, 655, 790, 495] }
+          ]
+        }
+      ],
+      "speaker_notes": "Q2 grew by 26 percent, the most of all quarters."
+    },
+    {
+      "title": "The harbor peaks when the university empties",
+      "content_elements": [
+        {
+          "element_type": "chart",
+          "chart_type": "line",
+          "title": "Trips by district, 2026 (thousand)",
+          "categories": ["Q1", "Q2", "Q3", "Q4"],
+          "series": [
+            { "name": "Old Town", "values": [130, 210, 250, 160] },
+            { "name": "Harbor", "values": [90, 170, 235, 125] },
+            { "name": "University", "values": [110, 165, 140, 145] },
+            { "name": "Riverside", "values": [50, 110, 165, 65] }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "E-bikes now carry half of all trips",
+      "content_elements": [
+        {
+          "element_type": "chart",
+          "chart_type": "stacked_column",
+          "title": "Trips by bike type, 2026 (thousand)",
+          "categories": ["Q1", "Q2", "Q3", "Q4"],
+          "series": [
+            { "name": "Classic", "values": [230, 345, 365, 220] },
+            { "name": "E-bike", "values": [150, 310, 425, 275] }
+          ]
+        },
+        {
+          "element_type": "text",
+          "title": "Why it matters",
+          "bullet_points": [
+            "39% of trips in Q1, 56% in Q4",
+            "Hilly routes are used for the first time",
+            "Batteries are the new bottleneck"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Nearly half of all rides are commutes",
+      "content_elements": [
+        {
+          "element_type": "chart",
+          "chart_type": "doughnut",
+          "title": "Purpose of trips (%)",
+          "categories": ["Commute", "Leisure", "Errands", "Tourism"],
+          "series": [{ "name": "Share", "values": [46, 27, 15, 12] }]
+        },
+        {
+          "element_type": "text",
+          "title": "What riders say",
+          "bullet_points": [
+            "Faster than the bus for trips under 4 km",
+            "More bikes wanted before 8 am",
+            "Tourists ask for day passes"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Where to build next",
+      "content_elements": [
+        {
+          "element_type": "table",
+          "headers": ["District", "Stations", "Trips (thousand)", "Trips per station", "Plan for 2027"],
+          "rows": [
+            ["Old Town", "42", "750", "17,900", "2 more stations, larger docks at the market"],
+            ["Harbor", "31", "620", "20,000", "9 more stations along the ferry terminal"],
+            ["University", "28", "560", "20,000", "6 more stations near the new campus"],
+            ["Riverside", "26", "390", "15,000", "Move 4 stations closer to the bridge"]
+          ]
+        }
+      ]
+    },
+    {
+      "title": "The harbor route opens in May",
+      "content_elements": [
+        {
+          "element_type": "text",
+          "bullet_points": [
+            "6 km of separated lanes",
+            "Connects the ferry with the main station",
+            "Lights and charging docks at every stop"
+          ]
+        },
+        {
+          "element_type": "image",
+          "source": "bike.png",
+          "alt_text": "Illustration of a bicycle on a path by the water at sunset",
+          "caption": "The new route along the waterfront"
+        }
+      ]
+    },
+    {
+      "slide_type": "closing",
+      "title": "Decisions needed",
+      "content_elements": [
+        {
+          "element_type": "text",
+          "bullet_points": [
+            "Approve 17 new stations",
+            "Extend the e-bike contract by March",
+            "Start the day pass before the summer season"
+          ]
+        }
+      ]
+    }
+  ]
+}

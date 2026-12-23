@@ -208,14 +208,13 @@ def create_app(service: PresentationService | None = None) -> gr.Blocks:
                     pasted = gr.Textbox(
                         label="Content", lines=12, placeholder="Paste notes, an article, a report…"
                     )
+                template = gr.Dropdown(template_choices, value=default_template, label="Visual template")
                 with gr.Row():
-                    template = gr.Dropdown(template_choices, value=default_template, label="Visual template")
                     style = gr.Dropdown(STYLES, value="Professional", label="Tone", allow_custom_value=True)
-                with gr.Row():
                     audience = gr.Textbox(label="Audience", value="General audience")
-                    max_slides = gr.Slider(
-                        3, settings.max_slides, value=min(12, settings.max_slides), step=1, label="Max slides"
-                    )
+                max_slides = gr.Slider(
+                    3, settings.max_slides, value=min(12, settings.max_slides), step=1, label="Max slides"
+                )
                 with gr.Row():
                     provider = gr.Dropdown(
                         provider_choices, value=settings.default_provider() or "openai", label="AI provider"

@@ -15,9 +15,10 @@ venv/
 coverage.xml
 htmlcov/
 
-# IDEs
+# IDEs and assistants
 .idea/
 .vscode/
+.claude/
 
 # Secrets - never commit real keys (use .env.example as the template)
 .env
@@ -32,6 +33,11 @@ exports/
 cache/
 /images/
 /data/*.pdf
+
+# Local notes - never commit
+CHANGELOG.md
+*AUDIT*.md
+*audit*.md
 
 # Misc
 repomix-output*
